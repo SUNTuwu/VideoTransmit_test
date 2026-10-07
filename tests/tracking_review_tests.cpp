@@ -1,6 +1,7 @@
 #include "tracking.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -264,19 +265,23 @@ int main() {
         for(int i=0;i<3*hz;++i,t+=dt) tracker.update(t,stationary_accel_imu,Vec3::Zero());
         struct TruthSample {double time; Quat q;};
         std::vector<TruthSample> truth{{t-dt,Quat::Identity()}};
-        double maxError=0,maxHistoryError=0;
+        double maxError=0,maxHistoryError=0,maxCacheError=0;
         bool allAvailable=true;
-        // Noncommuting rotations reveal reversed multiplication order. Stops
-        // and reversals also reveal extrapolating one current rate over old data.
+        // This oracle integrates the publicly exposed KF rate estimate using
+        // exact rotations. Filter response to the raw trajectory is tested
+        // separately below: numerical integration must not hide filter lag.
+        // Noncommuting rates also expose reversed multiplication order and
+        // incorrectly extrapolating the current rate over measured history.
         const Vec3 rates[]={{3,0,0},{0,-2,0},{0,0,4},{0,0,0},{0,0,-4},{1,2,-1}};
         for(const auto& rate:rates) {
             for(int i=0;i<hz/10;++i) {
                 const double interval=dt*(i%2?1.2:0.8);
                 t=truth.back().time+interval;
-                const Quat next=(truth.back().q*Quat(Eigen::AngleAxisd(rate.norm()*interval,
-                    rate.norm()>0?rate.normalized():Vec3::UnitX()))).normalized();
-                truth.push_back({t,next});
                 tracker.update(t,Vec3(3,0,0),imuToCamera(rate));
+                const Vec3 estimate=tracker.latestEstimatedOmega();
+                const Vec3 axis=estimate.norm()>0?estimate.normalized():Vec3::UnitX();
+                const Quat next=(truth.back().q*Quat(Eigen::AngleAxisd(estimate.norm()*interval,axis))).normalized();
+                truth.push_back({t,next});
                 // Keep an anchor for several displays, then replace it with a
                 // new camera frame; both cached and fresh paths must agree.
                 const size_t anchor=(truth.size()-1)/37*37;
@@ -284,7 +289,7 @@ int main() {
                 const auto flow=tracker.relativeVelocityFlow(truth[anchor].time,t+0.016,&available);
                 allAvailable=allAvailable&&available;
                 const Quat expected=truth[anchor].q.conjugate()*next*
-                    Quat(Eigen::AngleAxisd(rate.norm()*0.016,rate.norm()>0?rate.normalized():Vec3::UnitX()));
+                    Quat(Eigen::AngleAxisd(estimate.norm()*0.016,axis));
                 maxError=std::max(maxError,Quat(flow).angularDistance(expected));
                 if(truth.size()>10 && i%13==0) {
                     const size_t a=truth.size()-9,b=truth.size()-3;
@@ -295,12 +300,126 @@ int main() {
                     const auto pastFlow=tracker.relativeVelocityFlow(source,target,&available);
                     allAvailable=allAvailable&&available;
                     maxHistoryError=std::max(maxHistoryError,Quat(pastFlow).angularDistance(expectedPast));
+                    // The past query changes the cache source. Rebuilding the
+                    // original source must produce the same measured prefix
+                    // and must use the newest estimate for the future segment.
+                    const auto fresh=tracker.relativeVelocityFlow(truth[anchor].time,t+0.016,&available);
+                    allAvailable=allAvailable&&available;
+                    maxCacheError=std::max(maxCacheError,(fresh-flow).norm());
                 }
             }
         }
         check(allAvailable,"source-relative velocity history available at "+std::to_string(hz)+" Hz");
-        check(maxError<0.00001,"noncommuting start stop reversal velocity flow at "+std::to_string(hz)+" Hz",maxError);
-        check(maxHistoryError<0.00001,"fractional timestamp velocity flow at "+std::to_string(hz)+" Hz",maxHistoryError);
+        check(maxError<0.00001,"noncommuting estimated-rate velocity integration at "+std::to_string(hz)+" Hz",maxError);
+        check(maxHistoryError<0.00001,"fractional timestamp estimated-rate flow at "+std::to_string(hz)+" Hz",maxHistoryError);
+        check(maxCacheError<1e-11,"cached and rebuilt estimated-rate flow agree at "+std::to_string(hz)+" Hz",maxCacheError);
+    }
+    // Assess the estimator separately from velocity integration. A smoothed
+    // estimate intentionally differs from a raw gyro step, so report its
+    // response time rather than weakening the exact integration oracle above.
+    for(const int hz : {500,1000,2000}) {
+        PoseTracker tracker;
+        const double dt=1.0/hz;
+        double t=650;
+        for(int i=0;i<3*hz;++i,t+=dt) tracker.update(t,stationary_accel_imu,Vec3::Zero());
+        const Vec3 rate(0.6,-0.3,0.15);
+        for(int i=0;i<hz;++i,t+=dt) tracker.update(t,Vec3(3,0,0),imuToCamera(rate));
+        check((tracker.latestEstimatedOmega()-rate).norm()<1e-7,
+              "rate KF converges to constant angular velocity at "+std::to_string(hz)+" Hz",
+              (tracker.latestEstimatedOmega()-rate).norm());
+        uint32_t random=0x51ab739d;
+        const auto noise=[&]() {
+            random^=random<<13; random^=random>>17; random^=random<<5;
+            return 0.04*(2.0*double(random)/double(UINT32_MAX)-1.0);
+        };
+        double measuredEnergy=0,estimatedEnergy=0;
+        for(int i=0;i<hz;++i,t+=dt) {
+            const Vec3 disturbance(noise(),noise(),noise());
+            tracker.update(t,Vec3(3,0,0),imuToCamera(rate+disturbance));
+            measuredEnergy+=disturbance.squaredNorm();
+            estimatedEnergy+=(tracker.latestEstimatedOmega()-rate).squaredNorm();
+        }
+        const double noiseRatio=std::sqrt(estimatedEnergy/measuredEnergy);
+        check(noiseRatio<0.5,
+              "rate KF attenuates deterministic broadband gyro noise at "+std::to_string(hz)+" Hz",noiseRatio);
+        tracker.resetHistory();
+        for(int i=0;i<3*hz;++i,t+=dt) tracker.update(t,stationary_accel_imu,Vec3::Zero());
+        double t50=-1,t90=-1,peak=0,first=0;
+        for(int i=0;i<hz/5;++i,t+=dt) {
+            tracker.update(t,Vec3(3,0,0),Vec3(3,0,0));
+            const double estimate=tracker.latestEstimatedOmega().y();
+            if(i==0) first=estimate;
+            if(t50<0 && estimate>=1.5) t50=(i+1)*dt;
+            if(t90<0 && estimate>=2.7) t90=(i+1)*dt;
+            peak=std::max(peak,estimate);
+        }
+        check(first>0 && first<2.7,"velocity estimate uses KF rather than raw step at "+std::to_string(hz)+" Hz",first);
+        check(t50>0 && t50<=0.012,"rate KF step t50 milliseconds at "+std::to_string(hz)+" Hz",t50*1000);
+        check(t90>0 && t90<=0.025,"rate KF step t90 milliseconds at "+std::to_string(hz)+" Hz",t90*1000);
+        check(peak<=3.21,"rate KF step peak rad/s at "+std::to_string(hz)+" Hz",peak);
+        double stop10=-1,trough=0;
+        for(int i=0;i<hz/5;++i,t+=dt) {
+            tracker.update(t,Vec3(3,0,0),Vec3::Zero());
+            const double estimate=tracker.latestEstimatedOmega().y();
+            if(stop10<0 && estimate<=0.3) stop10=(i+1)*dt;
+            trough=std::min(trough,estimate);
+        }
+        check(stop10>0 && stop10<=0.025,"rate KF stop to ten percent milliseconds at "+std::to_string(hz)+" Hz",stop10*1000);
+        check(trough>=-0.21,"rate KF stop undershoot rad/s at "+std::to_string(hz)+" Hz",trough);
+        check(tracker.latestEstimatedOmega().norm()<0.0001,
+              "rate KF settles after stopping at "+std::to_string(hz)+" Hz",tracker.latestEstimatedOmega().norm());
+        // Neither a transport discontinuity nor a new clock epoch may retain
+        // rate/acceleration state from a previous moving segment.
+        tracker.update(t+0.5,Vec3(3,0,0),Vec3(0.4,0,0));
+        check((tracker.latestEstimatedOmega()-Vec3(0,0.4,0)).norm()<1e-12,
+              "serial outage starts a fresh rate estimate at "+std::to_string(hz)+" Hz");
+        tracker.resetHistory();
+        check(tracker.latestEstimatedOmega().norm()==0,
+              "clock reset exposes no stale rate estimate at "+std::to_string(hz)+" Hz");
+        tracker.update(1,stationary_accel_imu,Vec3(0.7,0,0));
+        const double restartError=(tracker.latestEstimatedOmega()-(Vec3(0,0.7,0)-tracker.stats().bias)).norm();
+        check(restartError<1e-12,
+              "new clock epoch seeds KF with the first measurement and current bias at "+std::to_string(hz)+" Hz",
+              restartError);
+    }
+    {
+        PoseTracker tracker;
+        struct EstimatedSample {double time; Vec3 rawEstimate;};
+        std::vector<EstimatedSample> interval;
+        bool calibratedInTest=false,available=false;
+        double source=0,previousMagnitude=0;
+        for(int i=0;i<=2200;++i) {
+            const double t=690+i*0.001;
+            tracker.update(t,stationary_accel_imu,Vec3(0.03,0,0));
+            const auto stats=tracker.stats();
+            if(i<1980) continue;
+            if(i==1980) source=t;
+            interval.push_back({t,tracker.latestEstimatedOmega()+stats.bias});
+            const auto flow=tracker.relativeVelocityFlow(source,t+0.008,&available);
+            if(stats.calibrated) {
+                Quat expected=Quat::Identity();
+                const auto exactIncrement=[](const Vec3& rate,double dt) {
+                    return Quat(Eigen::AngleAxisd(rate.norm()*dt,
+                        rate.norm()>0?rate.normalized():Vec3::UnitX()));
+                };
+                for(size_t j=1;j<interval.size();++j)
+                    expected=(expected*exactIncrement(interval[j].rawEstimate-stats.bias,
+                        interval[j].time-interval[j-1].time)).normalized();
+                expected=(expected*exactIncrement(interval.back().rawEstimate-stats.bias,0.008)).normalized();
+                check(previousMagnitude>0.0005,
+                      "bias cache test contains a pre-calibration velocity error",previousMagnitude);
+                check(available && Quat(flow).angularDistance(expected)<1e-9,
+                      "new bias estimate rebases cached KF rate history and forecast",
+                      Quat(flow).angularDistance(expected));
+                check(std::abs(tracker.latestEstimatedOmega().y())<0.000001,
+                      "known constant gyro offset is removed from KF rate output",
+                      tracker.latestEstimatedOmega().y());
+                calibratedInTest=true;
+                break;
+            }
+            previousMagnitude=Quat(flow).angularDistance(Quat::Identity());
+        }
+        check(calibratedInTest,"rate-history bias regression reaches stationary calibration");
     }
     {
         PoseTracker tracker;

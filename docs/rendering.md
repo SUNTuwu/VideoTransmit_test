@@ -19,7 +19,7 @@ pixel_full = [fx, fy] * ray_source.xy * theta_d / length(ray_source.xy) + [cx, c
 pixel_roi = pixel_full - [roi_x, roi_y]
 ```
 
-默认模式 2 使用原来的姿态路径：同一历史快照下计算 `(q_source.conjugate()*q_target).normalized().toRotationMatrix()`，等于 `transpose(R_world_from_source) * R_world_from_target`。模式 1 从源图时刻重新积分球面速度场 `dr/dt = ω × r`，用保半径的隐式中点法得到三个基向量的映射，传给上述矩阵；该模式不查询累计绝对姿态。二者时间边界相同，未来段均使用最新去零偏角速度，历史无效或断流时关闭补偿。光学投影中的 `theta` 仍用于查找鱼眼像素。
+默认模式 2 使用原来的姿态路径：同一历史快照下计算 `(q_source.conjugate()*q_target).normalized().toRotationMatrix()`，等于 `transpose(R_world_from_source) * R_world_from_target`。模式 1 从源图时刻重新积分球面速度场 `dr/dt = ω × r`，用保半径的隐式中点法得到三个基向量的映射，传给上述矩阵；该模式不查询累计绝对姿态。模式 1 的历史段和未来段均使用独立速率 KF 的估计输出减当前零偏，模式 2 的未来段保持最新原始角速度减零偏。二者时间边界相同，历史无效或断流时关闭补偿。光学投影中的 `theta` 仍用于查找鱼眼像素。
 
 HUD 的 `MODE 1 VELOCITY` / `MODE 2 ATTITUDE` 与 CSV `warp_mode` 对应。为保持 128 字节 push constants，`texture_params.z` 存储整数标志：bit 0 表示 sRGB swapchain，bits 1–2 表示模式；颜色编码仅检查 bit 0，模式不影响原图窗口或采样颜色。
 

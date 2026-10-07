@@ -47,6 +47,11 @@ class PoseTracker {
     Quat q_=Quat::Identity();
     Vec3 bias_=Vec3::Zero(), omega_=Vec3::Zero(), alpha_=Vec3::Zero();
     Vec3 filteredOmega_=Vec3::Zero();
+    // Independent rate estimator for velocity-mode display. Filter in raw
+    // camera coordinates; subtract the current EKF bias when querying the flow.
+    // Keeping this separate preserves the attitude mode's existing corrections.
+    Vec3 estimatedRawOmega_=Vec3::Zero(),estimatedRawAlpha_=Vec3::Zero();
+    Eigen::Matrix2d velocityRateP_[3];
     Eigen::Matrix<double,6,6> p_=Eigen::Matrix<double,6,6>::Identity()*0.01;
     Eigen::Matrix<double,2,2> rateP_[3];
     double time_=0,stillSince_=0;
@@ -55,7 +60,7 @@ class PoseTracker {
     std::deque<Pose> history_;
     // Rates stay in camera/body coordinates. The velocity display path integrates
     // only the source-frame interval and never reads the absolute EKF attitude.
-    struct GyroSample { double time; Vec3 raw; };
+    struct GyroSample { double time; Vec3 estimatedRaw; };
     std::deque<GyroSample> gyroHistory_;
     struct RelativeCache {
         bool valid=false;
@@ -64,6 +69,25 @@ class PoseTracker {
         Eigen::Matrix3d flow=Eigen::Matrix3d::Identity();
     };
     mutable RelativeCache relativeCache_;
+    void resetVelocityEstimate() {
+        estimatedRawOmega_.setZero();estimatedRawAlpha_.setZero();
+        for(auto& p:velocityRateP_)p=Eigen::Matrix2d::Identity();
+    }
+    void updateVelocityEstimate(const Vec3& raw,double dt) {
+        if(dt<=0){resetVelocityEstimate();estimatedRawOmega_=raw;return;}
+        Eigen::Matrix2d f;f<<1,dt,0,1;
+        Eigen::Matrix2d process;process<<dt*dt*dt/3,dt*dt/2,dt*dt/2,dt;
+        for(int i=0;i<3;++i){
+            Eigen::Vector2d x(estimatedRawOmega_[i],estimatedRawAlpha_[i]);x=f*x;
+            auto& p=velocityRateP_[i];p=f*p*f.transpose()+process*25;
+            const Eigen::Vector2d k=p.col(0)/(p(0,0)+0.0004);
+            x+=k*(raw[i]-x[0]);
+            const Eigen::RowVector2d h(1,0);
+            const Eigen::Matrix2d j=Eigen::Matrix2d::Identity()-k*h;
+            p=j*p*j.transpose()+0.0004*k*k.transpose();
+            estimatedRawOmega_[i]=x[0];estimatedRawAlpha_[i]=std::clamp(x[1],-30.0,30.0);
+        }
+    }
     // Caller holds mutex_. Keep a relative attitude query within one history
     // snapshot, including across transport clock resets and serial outages.
     Pose poseAtLocked(double t,bool* inHistory=nullptr) const {
@@ -87,7 +111,7 @@ class PoseTracker {
         return {t,lo->q.slerp(f,it->q),lo->omega*(1-f)+it->omega*f,lo->alpha*(1-f)+it->alpha*f,std::max(lo->sigma,it->sigma)};
     }
 public:
-    PoseTracker() { for(auto& p:rateP_) p=Eigen::Matrix2d::Identity(); }
+    PoseTracker() { for(auto& p:rateP_) p=Eigen::Matrix2d::Identity();resetVelocityEstimate(); }
     void update(double t,const Vec3& accelImuG,const Vec3& gyroImuRadians) {
         std::lock_guard<std::mutex> lock(mutex_);
         Vec3 a=imuToCamera(accelImuG), raw=imuToCamera(gyroImuRadians);
@@ -112,9 +136,9 @@ public:
             p_=f*p_*f.transpose();
             p_.diagonal().head<3>().array()+=2e-5*dt;
             p_.diagonal().tail<3>().array()+=1e-8*dt;
-            // Estimate acceleration for lever-arm correction and crop margins.
-            // Keep this smoother out of the display forecast: a sudden turn or
-            // stop otherwise takes ~20 ms to reach the measured angular rate.
+            // Existing auxiliary estimate for lever-arm correction and crop
+            // margins. Attitude-mode prediction still uses the newest raw-bias
+            // rate; velocity mode has its own explicitly filtered display rate.
             Eigen::Matrix2d f2; f2 << 1,dt,0,1;
             Eigen::Matrix2d process; process << dt*dt*dt/3,dt*dt/2,dt*dt/2,dt;
             for(int i=0;i<3;i++) {
@@ -167,9 +191,10 @@ public:
         omega_=raw-bias_;
         time_=t; stats_.samples++; stats_.stationary=still;
         stats_.lastTime=t;stats_.bias=bias_;stats_.sigma=std::sqrt(std::max(0.0,p_.topLeftCorner<3,3>().trace()/3));
+        updateVelocityEstimate(raw,dt);
         history_.push_back({t,q_,omega_,alpha_,stats_.sigma});
         while(history_.size()>2 && history_.front().time<t-2) history_.pop_front();
-        gyroHistory_.push_back({t,raw});
+        gyroHistory_.push_back({t,estimatedRawOmega_});
         while(gyroHistory_.size()>2 && gyroHistory_.front().time<t-2) gyroHistory_.pop_front();
     }
     // ROI margins need the newest rate/acceleration and sample time, without
@@ -177,6 +202,13 @@ public:
     Pose latestSample() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return history_.empty()?Pose{}:history_.back();
+    }
+    // Posterior rate at the latest IMU timestamp, not a future forecast. Mode 1
+    // uses this estimate for its future segment; mode 2 keeps Pose::omega.
+    Vec3 latestEstimatedOmega() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(gyroHistory_.empty())return Vec3::Zero();
+        return estimatedRawOmega_-bias_;
     }
     Pose poseAt(double t,bool* inHistory=nullptr) const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -198,7 +230,7 @@ public:
         return (source.q.conjugate()*target.q).normalized().toRotationMatrix();
     }
     // Maps a ray in the target camera into the source camera: R_source<-target.
-    // Body rates must be integrated over time; omega alone cannot describe a
+    // Estimated rates must be integrated over time; omega alone cannot describe a
     // turn followed by a stop. Each source image gets its own identity anchor,
     // so drift and gravity attitude corrections before its exposure cancel by
     // construction. Only gyro bias error over this short interval remains.
@@ -221,19 +253,20 @@ public:
         }
         auto it=std::upper_bound(gyroHistory_.begin(),gyroHistory_.end(),cache.end,
             [](double x,const GyroSample& p){return x<p.time;});
-        // Each measured rate represents the interval ending at its timestamp,
-        // matching the timestamp-driven gyro propagation above. Fractional
-        // exposure/display times use only the intersecting part of an interval.
+        // Each posterior rate represents the interval ending at its IMU
+        // timestamp. Keep true timestamps: filtering response is not a clock
+        // offset. Fractional queries use only the intersecting interval.
         while(cache.end<measuredEnd && it!=gyroHistory_.end()) {
             const double end=std::min(measuredEnd,it->time);
-            cache.flow=(cache.flow*sphericalVelocityStep(it->raw-bias_,end-cache.end)).eval();
+            cache.flow=(cache.flow*sphericalVelocityStep(it->estimatedRaw-bias_,end-cache.end)).eval();
             cache.end=end; ++it;
         }
         Eigen::Matrix3d result=cache.flow;
         // Prediction is never cached: arrival of a real sample immediately
-        // replaces it, and the latest raw rate responds to stops/reversals.
+        // replaces it. Use the latest Kalman rate estimate without adding an
+        // angular-acceleration forecast or silently switching back to raw gyro.
         const double ahead=targetTime-std::max(sourceTime,last);
-        if(ahead>0) result=(result*sphericalVelocityStep(gyroHistory_.back().raw-bias_,ahead)).eval();
+        if(ahead>0) result=(result*sphericalVelocityStep(gyroHistory_.back().estimatedRaw-bias_,ahead)).eval();
         if(available) *available=true;
         return result;
     }
@@ -245,6 +278,7 @@ public:
         stats_.initialized=false; stats_.lastTime=0; time_=0;
         stillCount_=0; stillSum_.setZero(); stillSum2_.setZero();
         omega_.setZero(); filteredOmega_.setZero(); alpha_.setZero();
+        resetVelocityEstimate();
     }
     TrackingStats stats() const {std::lock_guard<std::mutex> lock(mutex_);return stats_;}
     double relativeSigma(double horizon) const {
