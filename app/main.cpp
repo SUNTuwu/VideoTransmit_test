@@ -20,11 +20,19 @@
 #endif
 using namespace demo;
 namespace fs=std::filesystem;
+enum class WarpMode { Velocity=1, Attitude=2 };
+static const char* warpModeName(WarpMode mode){return mode==WarpMode::Velocity?"VELOCITY":"ATTITUDE";}
+static WarpMode parseWarpMode(const std::string& name){
+    if(name=="velocity")return WarpMode::Velocity;
+    if(name=="attitude")return WarpMode::Attitude;
+    throw std::runtime_error("--warp-mode must be velocity or attitude");
+}
 struct Options {
     std::string port="COM3",config="config/default.cfg",record,screenshot,metrics="artifacts/runtime.csv";
     int width=640,height=480,sourceWidth=640,sourceHeight=480,device=-1;
     double seconds=0,hz=60,fov=90,latency=35,prediction=8,sourceFps=60,maxFrameAgeMs=500,brightness=1;
     bool synthetic=false,noImu=false,validation=false,roi=true,list=false,calibrated=false,immediate=false,rawPreview=true,uncapped=false;
+    WarpMode warpMode=WarpMode::Attitude;
     std::map<std::string,double> cfg;
 };
 struct RepeatKey {
@@ -38,7 +46,7 @@ struct RepeatKey {
     }
 };
 static void loadConfig(Options& o,const std::string& file){std::ifstream f(file);if(!f)throw std::runtime_error("Cannot read config: "+file);std::string line;while(std::getline(f,line)){auto c=line.find('#');if(c!=std::string::npos)line.resize(c);auto eq=line.find('=');if(eq==std::string::npos)continue;auto key=line.substr(0,eq);key.erase(std::remove_if(key.begin(),key.end(),[](unsigned char c){return std::isspace(c);}),key.end());o.cfg[key]=std::stod(line.substr(eq+1));}auto get=[&](std::string k,double v){return o.cfg.count(k)?o.cfg[k]:v;};o.hz=get("display_hz",o.hz);o.fov=get("fov_deg",o.fov);o.latency=get("camera_latency_ms",o.latency);o.prediction=get("display_prediction_ms",o.prediction);o.brightness=get("brightness_gain",o.brightness);o.calibrated=get("latency_calibrated",0)>0;o.sourceWidth=int(get("source_width",o.sourceWidth));o.sourceHeight=int(get("source_height",o.sourceHeight));o.width=int(get("output_width",o.width));o.height=int(get("output_height",o.height));o.sourceFps=get("source_fps",o.sourceFps);o.maxFrameAgeMs=get("max_frame_age_ms",o.maxFrameAgeMs);}
-static Options args(int argc,char** argv){Options o;if(fs::exists(o.config))loadConfig(o,o.config);for(int i=1;i<argc;i++){std::string a=argv[i];auto val=[&](){if(i+1>=argc)throw std::runtime_error("Missing value for "+a);return std::string(argv[++i]);};if(a=="--help"){std::cout<<"imu_fisheye [--synthetic] [--no-imu] [--port COM3] [--seconds N]\n --list-cameras --device INDEX --config FILE --width 640 --height 480\n --source-width 640 --source-height 480 --source-fps 60 --display-hz 60 --fov 90\n --camera-latency-ms 35 --prediction-ms 8 --max-frame-age-ms 500 --no-roi --validation\n --screenshot artifacts/view.ppm --metrics artifacts/runtime.csv --brightness 1\n --raw-preview (default) / --no-raw-preview; --uncapped / --paced\n --record-sync artifacts/sync --seconds 20 (standalone calibration recorder)\n Keys: UP/DOWN brightness +/-0.25; LEFT/RIGHT camera delay +/-5ms\n SHIFT+LEFT/RIGHT display prediction +/-5ms; +/- camera gain\n SPACE compensation; R ROI; B recalibrate bias; V raw camera window; U toggle uncapped; ESC close focused view\n";std::exit(0);}else if(a=="--port")o.port=val();else if(a=="--config"){o.config=val();loadConfig(o,o.config);}else if(a=="--width")o.width=std::stoi(val());else if(a=="--height")o.height=std::stoi(val());else if(a=="--source-width")o.sourceWidth=std::stoi(val());else if(a=="--source-height")o.sourceHeight=std::stoi(val());else if(a=="--source-fps")o.sourceFps=std::stod(val());else if(a=="--max-frame-age-ms")o.maxFrameAgeMs=std::stod(val());else if(a=="--device")o.device=std::stoi(val());else if(a=="--display-hz")o.hz=std::stod(val());else if(a=="--seconds")o.seconds=std::stod(val());else if(a=="--fov")o.fov=std::stod(val());else if(a=="--camera-latency-ms")o.latency=std::stod(val());else if(a=="--prediction-ms")o.prediction=std::stod(val());else if(a=="--brightness")o.brightness=std::stod(val());else if(a=="--screenshot")o.screenshot=val();else if(a=="--metrics")o.metrics=val();else if(a=="--record-sync")o.record=val();else if(a=="--synthetic")o.synthetic=true;else if(a=="--no-imu")o.noImu=true;else if(a=="--raw-preview")o.rawPreview=true;else if(a=="--no-raw-preview")o.rawPreview=false;else if(a=="--no-roi")o.roi=false;else if(a=="--validation")o.validation=true;else if(a=="--uncapped")o.uncapped=true;else if(a=="--paced")o.uncapped=false;else if(a=="--immediate")o.immediate=true;else if(a=="--list-cameras")o.list=true;else throw std::runtime_error("Unknown option: "+a);}if(!std::isfinite(o.brightness)||o.brightness<0.25||o.brightness>16||o.hz<1||o.hz>500||o.fov<20||o.fov>160||o.latency<0||o.latency>500||o.prediction<0||o.prediction>100||o.width<64||o.height<64||o.sourceWidth<64||o.sourceHeight<64||!std::isfinite(o.sourceFps)||o.sourceFps<1||o.sourceFps>500||!std::isfinite(o.maxFrameAgeMs)||o.maxFrameAgeMs<1||o.maxFrameAgeMs>2000)throw std::runtime_error("Options outside supported range");return o;}
+static Options args(int argc,char** argv){Options o;if(fs::exists(o.config))loadConfig(o,o.config);for(int i=1;i<argc;i++){std::string a=argv[i];auto val=[&](){if(i+1>=argc)throw std::runtime_error("Missing value for "+a);return std::string(argv[++i]);};if(a=="--help"){std::cout<<"imu_fisheye [--synthetic] [--no-imu] [--port COM3] [--seconds N]\n --list-cameras --device INDEX --config FILE --width 640 --height 480\n --source-width 640 --source-height 480 --source-fps 60 --display-hz 60 --fov 90\n --camera-latency-ms 35 --prediction-ms 8 --max-frame-age-ms 500 --no-roi --validation\n --screenshot artifacts/view.ppm --metrics artifacts/runtime.csv --brightness 1\n --raw-preview (default) / --no-raw-preview; --uncapped / --paced\n --warp-mode attitude (default) / velocity\n --record-sync artifacts/sync --seconds 20 (standalone calibration recorder)\n Keys: UP/DOWN brightness +/-0.25; LEFT/RIGHT camera delay +/-5ms\n SHIFT+LEFT/RIGHT display prediction +/-5ms; +/- camera gain\n SPACE compensation; R ROI; B recalibrate bias; V raw camera window; U toggle uncapped; 1 velocity / 2 attitude; ESC close focused view\n";std::exit(0);}else if(a=="--warp-mode")o.warpMode=parseWarpMode(val());else if(a=="--port")o.port=val();else if(a=="--config"){o.config=val();loadConfig(o,o.config);}else if(a=="--width")o.width=std::stoi(val());else if(a=="--height")o.height=std::stoi(val());else if(a=="--source-width")o.sourceWidth=std::stoi(val());else if(a=="--source-height")o.sourceHeight=std::stoi(val());else if(a=="--source-fps")o.sourceFps=std::stod(val());else if(a=="--max-frame-age-ms")o.maxFrameAgeMs=std::stod(val());else if(a=="--device")o.device=std::stoi(val());else if(a=="--display-hz")o.hz=std::stod(val());else if(a=="--seconds")o.seconds=std::stod(val());else if(a=="--fov")o.fov=std::stod(val());else if(a=="--camera-latency-ms")o.latency=std::stod(val());else if(a=="--prediction-ms")o.prediction=std::stod(val());else if(a=="--brightness")o.brightness=std::stod(val());else if(a=="--screenshot")o.screenshot=val();else if(a=="--metrics")o.metrics=val();else if(a=="--record-sync")o.record=val();else if(a=="--synthetic")o.synthetic=true;else if(a=="--no-imu")o.noImu=true;else if(a=="--raw-preview")o.rawPreview=true;else if(a=="--no-raw-preview")o.rawPreview=false;else if(a=="--no-roi")o.roi=false;else if(a=="--validation")o.validation=true;else if(a=="--uncapped")o.uncapped=true;else if(a=="--paced")o.uncapped=false;else if(a=="--immediate")o.immediate=true;else if(a=="--list-cameras")o.list=true;else throw std::runtime_error("Unknown option: "+a);}if(!std::isfinite(o.brightness)||o.brightness<0.25||o.brightness>16||o.hz<1||o.hz>500||o.fov<20||o.fov>160||o.latency<0||o.latency>500||o.prediction<0||o.prediction>100||o.width<64||o.height<64||o.sourceWidth<64||o.sourceHeight<64||!std::isfinite(o.sourceFps)||o.sourceFps<1||o.sourceFps>500||!std::isfinite(o.maxFrameAgeMs)||o.maxFrameAgeMs<1||o.maxFrameAgeMs>2000)throw std::runtime_error("Options outside supported range");return o;}
 static Lens lensFor(const Options& o,int width,int height){Lens l;auto get=[&](const std::string& k,double d){auto it=o.cfg.find(k);return it==o.cfg.end()?d:it->second;};double sx=width/get("calibration_width",640),sy=height/get("calibration_height",480);l.thetaMax=get("theta_max_deg",105)*pi/180;l.fx=get("fx",0)*sx;l.fy=get("fy",0)*sy;l.cx=get("cx",0)*sx;l.cy=get("cy",0)*sy;if(l.fx<=0)l.fx=width*0.5/l.thetaMax;if(l.fy<=0)l.fy=l.fx;if(l.cx==0)l.cx=(width-1)*0.5;if(l.cy==0)l.cy=(height-1)*0.5;for(int i=0;i<4;i++)l.k[i]=get("k"+std::to_string(i+1),0);l.validRadius=get("valid_radius",0)*sx;return l;}
 static std::shared_ptr<CameraFrame> syntheticFrame(int width,int height,uint64_t seq,double t){
     static std::shared_ptr<CameraFrame> base;
@@ -93,7 +101,8 @@ int main(int argc,char** argv){try{
     if(o.rawPreview)openRaw();
     auto initialFb=renderer.framebuffer_size();
     std::cout<<"GPU "<<renderer.stats().device_name<<" present="<<renderer.stats().present_mode<<" validation="<<renderer.stats().validation_enabled<<"\nOutput "<<initialFb.first<<'x'<<initialFb.second<<(o.uncapped?" UNCAPPED submissions (display refresh unchanged)":" paced rendering")<<"; target "<<o.hz<<" Hz\nCamera latency "<<o.latency<<" ms ("<<(o.calibrated?"calibrated":"UNMEASURED provisional")<<") prediction "<<o.prediction<<" ms; maximum retained frame age "<<o.maxFrameAgeMs<<" ms\n";
-    parentDirectory(o.metrics);std::ofstream metrics(o.metrics);metrics<<"time,render_fps,camera_fps,gpu_ms,draw_ms,receipt_age_ms,estimated_image_age_ms,imu_age_ms,imu_rate,roi_fraction,synthetic_frames,crc_errors,sequence_gaps,sync_rtt_ms,compensation,validation_errors,source_width,source_height,output_width,output_height,brightness_gain,camera_latency_ms,prediction_ms,hardware_gain,hardware_gain_pending,raw_preview,raw_fps,raw_gpu_ms,raw_uploads,imu_transport_age_ms,imu_receive_gap_ms,imu_read_batch,sync_best_rtt_ms,sync_uncertainty_ms,imu_future_samples,imu_nonmonotonic_samples,upload_gpu_ms,cpu_frame_wait_ms,cpu_upload_wait_ms,cpu_upload_copy_ms,cpu_acquire_ms,cpu_present_ms,uploaded_bytes,cpu_flow_ms,pose_to_render_call_ms,uncapped,camera_sequence,camera_skipped_frames,camera_source_timestamp_valid,camera_source_timestamp_s,camera_host_receipt_s,camera_rgba_copy_ms,imu_overrun_packets,imu_polled_packets,imu_device_drops_low16\n";
+    std::cout<<"WARP MODE "<<int(o.warpMode)<<' '<<warpModeName(o.warpMode)<<" (1 velocity / 2 attitude)\n";
+    parentDirectory(o.metrics);std::ofstream metrics(o.metrics);metrics<<"time,render_fps,camera_fps,gpu_ms,draw_ms,receipt_age_ms,estimated_image_age_ms,imu_age_ms,imu_rate,roi_fraction,synthetic_frames,crc_errors,sequence_gaps,sync_rtt_ms,compensation,validation_errors,source_width,source_height,output_width,output_height,brightness_gain,camera_latency_ms,prediction_ms,hardware_gain,hardware_gain_pending,raw_preview,raw_fps,raw_gpu_ms,raw_uploads,imu_transport_age_ms,imu_receive_gap_ms,imu_read_batch,sync_best_rtt_ms,sync_uncertainty_ms,imu_future_samples,imu_nonmonotonic_samples,upload_gpu_ms,cpu_frame_wait_ms,cpu_upload_wait_ms,cpu_upload_copy_ms,cpu_acquire_ms,cpu_present_ms,uploaded_bytes,cpu_flow_ms,pose_to_render_call_ms,uncapped,camera_sequence,camera_skipped_frames,camera_source_timestamp_valid,camera_source_timestamp_s,camera_host_receipt_s,camera_rgba_copy_ms,imu_overrun_packets,imu_polled_packets,imu_device_drops_low16,warp_mode\n";
     double start=cameraSteadySeconds(),next=start,lastStats=start;uint64_t cameraCount=0,lastCameraCount=0,drawCount=0,lastDrawCount=0,synthCount=0,lastImuCount=imu.stats().packets;
     // Only gaps between frames observed by this consumer are counted. The
     // producer sequence also includes publications overwritten in the latest slot.
@@ -101,7 +110,7 @@ int main(int argc,char** argv){try{
     std::shared_ptr<const CameraFrame> frame;Rect uploaded{};Lens lens;bool compensation=true,prevSpace=false,prevR=false,prevB=false,screenshotTaken=false;
     double lastAge=0,lastImuAge=0,roiFraction=1;
     RepeatKey brighter,darker,earlier,later,gainUp,gainDown;
-    bool prevV=false,prevU=false;
+    bool prevV=false,prevU=false,prevVelocity=false,prevAttitude=false;
     double flowCpuMs=0,poseToRenderCallMs=0;
     int desiredGain=camera.gainState().value;
     while(!renderer.should_close()){
@@ -114,6 +123,18 @@ int main(int argc,char** argv){try{
         const bool ukey=key(85);
         if(ukey&&!prevU){o.uncapped=!o.uncapped;next=cameraSteadySeconds();std::cout<<"RENDER "<<(o.uncapped?"UNCAPPED":"PACED")<<'\n';}
         prevU=ukey;
+        const bool velocityKey=key(49)||key(321),attitudeKey=key(50)||key(322);
+        WarpMode requestedMode=o.warpMode;
+        if(velocityKey&&!prevVelocity)requestedMode=WarpMode::Velocity;
+        if(attitudeKey&&!prevAttitude)requestedMode=WarpMode::Attitude;
+        prevVelocity=velocityKey;prevAttitude=attitudeKey;
+        if(requestedMode!=o.warpMode){
+            o.warpMode=requestedMode;
+            // Re-evaluate the current source ROI without clearing IMU history,
+            // bias or clock calibration, so both paths can be compared live.
+            uploaded={};
+            std::cout<<"WARP MODE "<<int(o.warpMode)<<' '<<warpModeName(o.warpMode)<<'\n';
+        }
         double t=cameraSteadySeconds();if(o.seconds>0&&t-start>=o.seconds)break;
         // Keys only change parameters. Camera USB control writes run on the
         // capture worker, so holding a key cannot block the display on its I/O.
@@ -165,22 +186,27 @@ int main(int argc,char** argv){try{
         auto ts=tracker.stats();auto is=imu.stats();
         Pose target;
         Eigen::Matrix3d rot=Eigen::Matrix3d::Identity();
-        auto refreshFlow=[&](){
+        auto refreshWarp=[&](){
             const double beginFlow=cameraSteadySeconds();
             t=beginFlow;ts=tracker.stats();is=imu.stats();target=tracker.latestSample();
             lastAge=(t-frame->hostReceiptSeconds)*1000;
             lastImuAge=ts.initialized?(t-ts.lastTime)*1000:1e9;
-            // Integrate the spherical velocity field dr/dt = omega x r only
-            // from THIS source-image time. No accumulated attitude is sampled.
-            rot=tracker.relativeVelocityFlow(frame->hostReceiptSeconds-o.latency*.001,
-                                             t+o.prediction*.001,&historical);
+            const double sourceTime=frame->hostReceiptSeconds-o.latency*.001;
+            const double targetTime=t+o.prediction*.001;
+            // Both modes use the same source image time and display horizon.
+            // Attitude restores the original historical/predicted pose path;
+            // velocity integrates only this image's spherical velocity field.
+            if(o.warpMode==WarpMode::Attitude)
+                rot=tracker.relativeAttitude(sourceTime,targetTime,&historical);
+            else
+                rot=tracker.relativeVelocityFlow(sourceTime,targetTime,&historical);
             active=compensation&&historical&&ts.calibrated&&lastImuAge<50&&
                    lastAge<o.maxFrameAgeMs&&is.synced;
             if(!active)rot.setIdentity();
             if(o.synthetic&&compensation)rot=Eigen::AngleAxisd(0.18*std::sin((t-start)*1.4),Vec3::UnitY()).toRotationMatrix();
             flowCpuMs+=(cameraSteadySeconds()-beginFlow)*1000;
         };
-        refreshFlow();
+        refreshWarp();
         auto fb=renderer.framebuffer_size();double aspect=fb.first?double(fb.second)/fb.first:double(o.height)/o.width;
         double relativeHorizon=std::max(0.0,t+(o.prediction+o.latency)*0.001-frame->hostReceiptSeconds);
         // Retain more border while a slower camera image is reused. This is a
@@ -198,17 +224,17 @@ int main(int argc,char** argv){try{
             uploadRoi(renderer,*frame,uploaded);
         };
         if(newFrame||!contains(uploaded,needed))retainRoi(needed);
-        // Upload runs on the GPU while the CPU prepares. Complete all display
-        // waits BEFORE the final gyro snapshot, keeping at most one draw queued.
+        // Upload runs on the GPU while the CPU prepares. Complete fence/acquire
+        // waits BEFORE the final motion snapshot, keeping at most one draw queued.
         const bool prepared=renderer.prepare_frame();
         if(prepared){
-            refreshFlow();
+            refreshWarp();
             Rect lateNeeded=o.roi?sourceRoi(frame->width,frame->height,lens,rot,o.fov,aspect,0.01):Rect{0,0,frame->width,frame->height};
             if(!contains(uploaded,lateNeeded)){
                 // A reversal during a long driver wait escaped the guard band.
                 // Full upload is a rare fallback that also covers newer rates.
                 retainRoi({0,0,frame->width,frame->height});
-                refreshFlow();
+                refreshWarp();
             }
         }
         roiFraction=double(uploaded.w)*uploaded.h/(double(frame->width)*frame->height);
@@ -216,6 +242,7 @@ int main(int argc,char** argv){try{
         p.fx=float(lens.fx);p.fy=float(lens.fy);p.cx=float(lens.cx);p.cy=float(lens.cy);for(int i=0;i<4;i++)p.k[i]=float(lens.k[i]);p.theta_max_radians=float(lens.thetaMax);p.output_fov_degrees=float(o.fov);p.valid_radius_pixels=float(lens.validRadius);
         gain=camera.gainState();
         p.brightness_gain=float(o.brightness);p.show_overlay=true;
+        p.compensation_mode=int(o.warpMode);
         p.camera_latency_ms=float(o.latency);p.prediction_ms=float(o.prediction);
         p.hardware_gain=gain.supported?gain.value:-1;
         if(!o.screenshot.empty()&&!screenshotTaken&&t-start>2){parentDirectory(o.screenshot);renderer.request_screenshot(o.screenshot);screenshotTaken=true;}
@@ -246,7 +273,7 @@ int main(int argc,char** argv){try{
         }
         if(t-lastStats>=1){double span=t-lastStats;auto rs=renderer.stats();double fps=(drawCount-lastDrawCount)/span,cfps=(cameraCount-lastCameraCount)/span,irate=(is.packets-lastImuCount)/span;
             const char* state=active?"WARP ON":o.synthetic?"SYNTHETIC":!compensation?"WARP OFF":lastAge>=o.maxFrameAgeMs?"CAMERA STALE":!ts.initialized?"WAIT IMU":lastImuAge>=50?"IMU STALE":!ts.calibrated?"HOLD STILL 2s":!is.synced?"WAIT IMU SYNC":!historical?"WAIT POSE HISTORY":"WAIT IMU";
-            std::ostringstream title;title<<std::fixed<<std::setprecision(1)<<"IMU Fisheye "<<fb.first<<'x'<<fb.second<<" | "<<"render "<<fps<<"fps camera "<<cfps<<"fps | "<<(o.uncapped?"UNCAPPED":"PACED")<<" | GPU draw "<<rs.gpu_ms<<"ms | "<<state<<" | BRIGHT "<<std::setprecision(2)<<o.brightness<<"x DELAY "<<std::setprecision(0)<<o.latency<<"ms PRED "<<o.prediction<<"ms | GAIN "<<(gain.supported?std::to_string(gain.value):"N/A")<<(gain.pending?" PENDING":gain.error.empty()?"":" ERROR");renderer.set_title(title.str());
+            std::ostringstream title;title<<std::fixed<<std::setprecision(1)<<"IMU Fisheye "<<fb.first<<'x'<<fb.second<<" | "<<"render "<<fps<<"fps camera "<<cfps<<"fps | "<<(o.uncapped?"UNCAPPED":"PACED")<<" | GPU draw "<<rs.gpu_ms<<"ms | "<<state<<" | MODE "<<int(o.warpMode)<<' '<<warpModeName(o.warpMode)<<" | BRIGHT "<<std::setprecision(2)<<o.brightness<<"x DELAY "<<std::setprecision(0)<<o.latency<<"ms PRED "<<o.prediction<<"ms | GAIN "<<(gain.supported?std::to_string(gain.value):"N/A")<<(gain.pending?" PENDING":gain.error.empty()?"":" ERROR");renderer.set_title(title.str());
             std::cout<<title.str()<<" imu="<<int(irate)<<"Hz age="<<lastImuAge<<"ms rx_age="<<is.transportAgeMs<<"ms rtt="<<is.syncBestRttMs<<"ms sync="<<is.synced<<" camera_age="<<lastAge<<"ms"<<(is.error.empty()?"":" ERROR "+is.error)<<'\n';
             const double rawFps=(rawDrawCount-lastRawDrawCount)/span;
             if(raw){
@@ -255,7 +282,7 @@ int main(int argc,char** argv){try{
                     <<std::setprecision(2)<<o.brightness<<"x | V: close";
                 raw->set_title(rawTitle.str());
             }
-            metrics<<std::fixed<<std::setprecision(6)<<t-start<<','<<fps<<','<<cfps<<','<<rs.gpu_ms<<','<<rs.draw_ms<<','<<lastAge<<','<<lastAge+o.latency<<','<<lastImuAge<<','<<irate<<','<<roiFraction<<','<<synthCount<<','<<is.crcErrors<<','<<is.missing<<','<<is.syncRttMs<<','<<active<<','<<rs.validation_errors<<','<<frame->width<<','<<frame->height<<','<<fb.first<<','<<fb.second<<','<<o.brightness<<','<<o.latency<<','<<o.prediction<<','<<p.hardware_gain<<','<<gain.pending<<','<<bool(raw)<<','<<rawFps<<','<<(raw?raw->stats().gpu_ms:0)<<','<<(raw?raw->stats().uploaded_frames:0)<<','<<is.transportAgeMs<<','<<is.receiveGapMs<<','<<is.receiveBatchPackets<<','<<is.syncBestRttMs<<','<<is.syncUncertaintyMs<<','<<is.futureSamples<<','<<is.nonmonotonicSamples<<','<<rs.upload_gpu_ms<<','<<rs.cpu_frame_wait_ms<<','<<rs.cpu_upload_wait_ms<<','<<rs.cpu_upload_copy_ms<<','<<rs.cpu_acquire_ms<<','<<rs.cpu_present_ms<<','<<rs.uploaded_bytes<<','<<flowCpuMs<<','<<poseToRenderCallMs<<','<<o.uncapped<<','<<frame->sequence<<','<<cameraSkippedFrames<<','<<frame->sourceTimestampValid<<','<<frame->sourceTimestampSeconds<<','<<frame->hostReceiptSeconds<<','<<frame->rgbaCopyMs<<','<<is.overrunPackets<<','<<is.polledPackets<<','<<is.deviceDrops<<'\n';metrics.flush();lastStats=t;lastDrawCount=drawCount;lastCameraCount=cameraCount;lastImuCount=is.packets;lastRawDrawCount=rawDrawCount;
+            metrics<<std::fixed<<std::setprecision(6)<<t-start<<','<<fps<<','<<cfps<<','<<rs.gpu_ms<<','<<rs.draw_ms<<','<<lastAge<<','<<lastAge+o.latency<<','<<lastImuAge<<','<<irate<<','<<roiFraction<<','<<synthCount<<','<<is.crcErrors<<','<<is.missing<<','<<is.syncRttMs<<','<<active<<','<<rs.validation_errors<<','<<frame->width<<','<<frame->height<<','<<fb.first<<','<<fb.second<<','<<o.brightness<<','<<o.latency<<','<<o.prediction<<','<<p.hardware_gain<<','<<gain.pending<<','<<bool(raw)<<','<<rawFps<<','<<(raw?raw->stats().gpu_ms:0)<<','<<(raw?raw->stats().uploaded_frames:0)<<','<<is.transportAgeMs<<','<<is.receiveGapMs<<','<<is.receiveBatchPackets<<','<<is.syncBestRttMs<<','<<is.syncUncertaintyMs<<','<<is.futureSamples<<','<<is.nonmonotonicSamples<<','<<rs.upload_gpu_ms<<','<<rs.cpu_frame_wait_ms<<','<<rs.cpu_upload_wait_ms<<','<<rs.cpu_upload_copy_ms<<','<<rs.cpu_acquire_ms<<','<<rs.cpu_present_ms<<','<<rs.uploaded_bytes<<','<<flowCpuMs<<','<<poseToRenderCallMs<<','<<o.uncapped<<','<<frame->sequence<<','<<cameraSkippedFrames<<','<<frame->sourceTimestampValid<<','<<frame->sourceTimestampSeconds<<','<<frame->hostReceiptSeconds<<','<<frame->rgbaCopyMs<<','<<is.overrunPackets<<','<<is.polledPackets<<','<<is.deviceDrops<<','<<int(o.warpMode)<<'\n';metrics.flush();lastStats=t;lastDrawCount=drawCount;lastCameraCount=cameraCount;lastImuCount=is.packets;lastRawDrawCount=rawDrawCount;
         }
     }
     renderer.wait_for_frame();auto rs=renderer.stats();std::cout<<"FINAL submitted="<<rs.submitted_frames<<" uploaded="<<rs.uploaded_frames<<" repeat-reprojected="<<synthCount<<" validation_errors="<<rs.validation_errors<<"\n";return rs.validation_errors?3:0;

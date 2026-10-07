@@ -53,7 +53,7 @@ class PoseTracker {
     Vec3 stillSum_=Vec3::Zero(),stillSum2_=Vec3::Zero(); int stillCount_=0;
     TrackingStats stats_;
     std::deque<Pose> history_;
-    // Rates stay in camera/body coordinates. The display transform integrates
+    // Rates stay in camera/body coordinates. The velocity display path integrates
     // only the source-frame interval and never reads the absolute EKF attitude.
     struct GyroSample { double time; Vec3 raw; };
     std::deque<GyroSample> gyroHistory_;
@@ -64,6 +64,28 @@ class PoseTracker {
         Eigen::Matrix3d flow=Eigen::Matrix3d::Identity();
     };
     mutable RelativeCache relativeCache_;
+    // Caller holds mutex_. Keep a relative attitude query within one history
+    // snapshot, including across transport clock resets and serial outages.
+    Pose poseAtLocked(double t,bool* inHistory=nullptr) const {
+        if(inHistory) *inHistory=false;
+        if(!std::isfinite(t)) return {};
+        if(history_.empty()) return {};
+        if(t<=history_.front().time) {if(inHistory)*inHistory=t==history_.front().time;return history_.front();}
+        if(t>=history_.back().time) {
+            Pose p=history_.back(); double dt=std::clamp(t-p.time,0.0,0.1);
+            // Short-horizon constant-rate prediction responds to the newest gyro
+            // immediately. The smoothed acceleration may still point the wrong
+            // way after a stop/reversal, so use it for uncertainty, not rotation.
+            double at=std::min(dt,0.02);
+            p.q=(p.q*rotationVector(p.omega*dt)).normalized();
+            p.sigma+=dt*0.02+0.5*at*at*p.alpha.norm()*0.1;
+            p.time+=dt; if(inHistory)*inHistory=t<=history_.back().time+0.1;return p;
+        }
+        auto it=std::lower_bound(history_.begin(),history_.end(),t,[](const Pose& p,double x){return p.time<x;});
+        auto lo=it-1;double f=(t-lo->time)/(it->time-lo->time);
+        if(inHistory)*inHistory=true;
+        return {t,lo->q.slerp(f,it->q),lo->omega*(1-f)+it->omega*f,lo->alpha*(1-f)+it->alpha*f,std::max(lo->sigma,it->sigma)};
+    }
 public:
     PoseTracker() { for(auto& p:rateP_) p=Eigen::Matrix2d::Identity(); }
     void update(double t,const Vec3& accelImuG,const Vec3& gyroImuRadians) {
@@ -158,24 +180,22 @@ public:
     }
     Pose poseAt(double t,bool* inHistory=nullptr) const {
         std::lock_guard<std::mutex> lock(mutex_);
-        if(inHistory) *inHistory=false;
-        if(!std::isfinite(t)) return {};
-        if(history_.empty()) return {};
-        if(t<=history_.front().time) {if(inHistory)*inHistory=t==history_.front().time;return history_.front();}
-        if(t>=history_.back().time) {
-            Pose p=history_.back(); double dt=std::clamp(t-p.time,0.0,0.1);
-            // Short-horizon constant-rate prediction responds to the newest gyro
-            // immediately. The smoothed acceleration may still point the wrong
-            // way after a stop/reversal, so use it for uncertainty, not rotation.
-            double at=std::min(dt,0.02);
-            p.q=(p.q*rotationVector(p.omega*dt)).normalized();
-            p.sigma+=dt*0.02+0.5*at*at*p.alpha.norm()*0.1;
-            p.time+=dt; if(inHistory)*inHistory=t<=history_.back().time+0.1;return p;
-        }
-        auto it=std::lower_bound(history_.begin(),history_.end(),t,[](const Pose& p,double x){return p.time<x;});
-        auto lo=it-1;double f=(t-lo->time)/(it->time-lo->time);
-        if(inHistory)*inHistory=true;
-        return {t,lo->q.slerp(f,it->q),lo->omega*(1-f)+it->omega*f,lo->alpha*(1-f)+it->alpha*f,std::max(lo->sigma,it->sigma)};
+        return poseAtLocked(t,inHistory);
+    }
+    // Restores the EKF attitude path: each quaternion maps camera to world, so
+    // q_source^-1 * q_target maps a target ray back into the source image.
+    // Unlike velocity flow, attitude corrections inside this interval remain.
+    Eigen::Matrix3d relativeAttitude(double sourceTime,double targetTime,bool* available=nullptr) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(available) *available=false;
+        if(!std::isfinite(sourceTime) || !std::isfinite(targetTime) || sourceTime>targetTime)
+            return Eigen::Matrix3d::Identity();
+        bool sourceValid=false,targetValid=false;
+        const auto source=poseAtLocked(sourceTime,&sourceValid);
+        const auto target=poseAtLocked(targetTime,&targetValid);
+        if(!sourceValid || !targetValid) return Eigen::Matrix3d::Identity();
+        if(available) *available=true;
+        return (source.q.conjugate()*target.q).normalized().toRotationMatrix();
     }
     // Maps a ray in the target camera into the source camera: R_source<-target.
     // Body rates must be integrated over time; omega alone cannot describe a

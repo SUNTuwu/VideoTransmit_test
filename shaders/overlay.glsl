@@ -3,6 +3,7 @@
 // p.rotation_row0.w: camera delay in ms; a negative value hides the overlay.
 // p.rotation_row1.w: prediction in ms. p.rotation_row2.w: gain (-1 unavailable).
 // p.texture_params.w: display RGB multiplier (not a physical exposure value).
+// p.texture_params.z: integer flags; bits 1..2 select the compensation label.
 #ifndef IMU_FISHEYE_OVERLAY_GLSL
 #define IMU_FISHEYE_OVERLAY_GLSL
 
@@ -12,6 +13,9 @@ const uint hudDelay[8] = uint[](67u, 65u, 77u, 32u, 65u, 71u, 69u, 32u); // CAM 
 const uint hudPrediction[9] = uint[](77u, 83u, 32u, 32u, 80u, 82u, 69u, 68u, 32u);
 const uint hudCameraKeys[34] = uint[](85u, 80u, 47u, 68u, 78u, 58u, 66u, 82u, 73u, 71u, 72u, 84u, 32u, 32u, 76u, 69u, 70u, 84u, 47u, 82u, 73u, 71u, 72u, 84u, 58u, 68u, 69u, 76u, 65u, 89u, 32u, 53u, 77u, 83u);
 const uint hudPredictKeys[35] = uint[](83u, 72u, 73u, 70u, 84u, 43u, 76u, 69u, 70u, 84u, 47u, 82u, 73u, 71u, 72u, 84u, 58u, 80u, 82u, 69u, 68u, 32u, 53u, 77u, 83u, 32u, 32u, 43u, 47u, 45u, 58u, 71u, 65u, 73u, 78u);
+const uint hudVelocityMode[15] = uint[](77u, 79u, 68u, 69u, 32u, 49u, 32u, 86u, 69u, 76u, 79u, 67u, 73u, 84u, 89u); // MODE 1 VELOCITY
+const uint hudAttitudeMode[15] = uint[](77u, 79u, 68u, 69u, 32u, 50u, 32u, 65u, 84u, 84u, 73u, 84u, 85u, 68u, 69u); // MODE 2 ATTITUDE
+const uint hudModeKeys[21] = uint[](49u, 58u, 86u, 69u, 76u, 79u, 67u, 73u, 84u, 89u, 32u, 50u, 58u, 65u, 84u, 84u, 73u, 84u, 85u, 68u, 69u); // 1:VELOCITY 2:ATTITUDE
 
 // Two 32-bit words hold seven rows of five bits, avoiding shaderInt64.
 uint hudGlyphRow(uint character, int row) {
@@ -105,6 +109,11 @@ uint hudCharacter(int line, int column) {
         return hudCameraKeys[column];
     } else if (line == 3 && column < 35) {
         return hudPredictKeys[column];
+    } else if (line == 4 && column < 15) {
+        uint mode = (uint(p.texture_params.z) >> 1u) & 3u;
+        return mode == 1u ? hudVelocityMode[column] : hudAttitudeMode[column];
+    } else if (line == 5 && column < 21) {
+        return hudModeKeys[column];
     }
     return 32u;
 }
@@ -116,12 +125,12 @@ bool drawOverlay(out vec4 result) {
     float viewportWidth = gl_FragCoord.x / max(uv.x, 0.000001);
     int scale = viewportWidth >= 1000.0 ? 3 : 2;
     ivec2 local = ivec2(gl_FragCoord.xy) - ivec2(12);
-    ivec2 size = ivec2(35 * 6 + 8, 4 * 8 + 8) * scale;
+    ivec2 size = ivec2(35 * 6 + 8, 6 * 8 + 8) * scale;
     if (any(lessThan(local, ivec2(0))) || any(greaterThanEqual(local, size))) return false;
 
     result = vec4(0.018, 0.025, 0.036, 1.0);
     ivec2 grid = local / scale - ivec2(4);
-    if (any(lessThan(grid, ivec2(0))) || grid.x >= 35 * 6 || grid.y >= 4 * 8)
+    if (any(lessThan(grid, ivec2(0))) || grid.x >= 35 * 6 || grid.y >= 6 * 8)
         return true;
     int column = grid.x / 6;
     int line = grid.y / 8;
@@ -130,7 +139,7 @@ bool drawOverlay(out vec4 result) {
     if (x < 5 && y < 7) {
         uint row = hudGlyphRow(hudCharacter(line, column), y);
         if ((row & (1u << uint(4 - x))) != 0u)
-            result = vec4(line < 2 ? vec3(0.90, 0.96, 1.0) : vec3(0.73, 0.81, 0.87), 1.0);
+            result = vec4(line < 2 || line == 4 ? vec3(0.90, 0.96, 1.0) : vec3(0.73, 0.81, 0.87), 1.0);
     }
     return true;
 }

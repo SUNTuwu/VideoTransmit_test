@@ -32,6 +32,7 @@ struct RenderParams {
     // Aspect-fit the uploaded image without fisheye mapping, motion or overlay.
     bool raw_preview = false;
     bool show_overlay = false;
+    int compensation_mode = 2; // HUD only: 1 = velocity flow, 2 = attitude.
     float camera_latency_ms = 0;
     float prediction_ms = 0;
     int hardware_gain = -1; // Negative: unavailable.

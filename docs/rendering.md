@@ -11,14 +11,17 @@
 ```text
 ray_target = [(2u-1) tan(hfov/2), (2v-1) tan(hfov/2) output_height/output_width, 1]
 ray_source = R_target_to_source * ray_target
-R_target_to_source = velocity_flow(source_time, target_time)
+R_target_to_source = relative_attitude(source_time, target_time) // default: key 2
+// or velocity_flow(source_time, target_time) with key 1
 theta = atan2(length(ray_source.xy), ray_source.z)
 theta_d = theta * (1 + k1 theta² + k2 theta⁴ + k3 theta⁶ + k4 theta⁸)
 pixel_full = [fx, fy] * ray_source.xy * theta_d / length(ray_source.xy) + [cx, cy]
 pixel_roi = pixel_full - [roi_x, roi_y]
 ```
 
-当前 CPU 从源图时刻重新积分球面速度场 `dr/dt = ω × r`，用保半径的隐式中点法得到三个基向量的映射，传给上述矩阵；显示路径不再从两个累计绝对姿态相减得到矩阵。`transpose(R_world_from_source) * R_world_from_target` 仅是理想旋转下的等价数学关系。每张源图重建参考限制了零偏误差积累的时长，但不消除该区间内的角速度偏差。光学投影中的 `theta` 仍用于查找鱼眼像素。
+默认模式 2 使用原来的姿态路径：同一历史快照下计算 `(q_source.conjugate()*q_target).normalized().toRotationMatrix()`，等于 `transpose(R_world_from_source) * R_world_from_target`。模式 1 从源图时刻重新积分球面速度场 `dr/dt = ω × r`，用保半径的隐式中点法得到三个基向量的映射，传给上述矩阵；该模式不查询累计绝对姿态。二者时间边界相同，未来段均使用最新去零偏角速度，历史无效或断流时关闭补偿。光学投影中的 `theta` 仍用于查找鱼眼像素。
+
+HUD 的 `MODE 1 VELOCITY` / `MODE 2 ATTITUDE` 与 CSV `warp_mode` 对应。为保持 128 字节 push constants，`texture_params.z` 存储整数标志：bit 0 表示 sRGB swapchain，bits 1–2 表示模式；颜色编码仅检查 bit 0，模式不影响原图窗口或采样颜色。
 
 `atan2` 保留大于 90° 的入射角，适用于名义 210° 视场的鱼眼；不能使用 `atan(r/z)`。光轴处使用有限除数避免除零。`theta_max_radians` 默认约 105°；可选 `valid_radius_pixels` 限制以主点为圆心的有效成像半径。实际切边形状还受源图像边界限制，默认模型不替代标定。
 

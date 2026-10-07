@@ -175,8 +175,74 @@ int main() {
         }
         check(maxJitter < 0.0005, "bounded sample noise keeps predicted angular jitter small", maxJitter);
     }
-    // Primary display path evolves spherical velocity, not EKF attitude. The
-    // independent oracle below uses exact rotations solely to check that flow.
+    // Relative attitude must remove the source pose in the correct order. A
+    // nonzero initial orientation and noncommuting body turns expose direction
+    // mistakes that an identity pose or single-axis trajectory would hide.
+    {
+        PoseTracker tracker;
+        const Quat initial(Eigen::AngleAxisd(0.35,Vec3::UnitX()));
+        const double start=550;
+        tracker.update(start,imuToCamera(initial.conjugate()*Vec3(0,-1,0)),Vec3::Zero());
+        struct TruthSample {double time; Quat q;};
+        std::vector<TruthSample> truth{{start,initial}};
+        double maxError=0,maxHistoryError=0;
+        bool allAvailable=true;
+        const Vec3 rates[]={{3,0,0},{0,-2,0},{0,0,4},{0,0,0},{0,0,-4},{1,2,-1}};
+        for(const auto& rate:rates) {
+            for(int i=0;i<200;++i) {
+                const double dt=i%2?0.0012:0.0008;
+                const double t=truth.back().time+dt;
+                const Vec3 axis=rate.norm()>0?rate.normalized():Vec3::UnitX();
+                const Quat next=(truth.back().q*Quat(Eigen::AngleAxisd(rate.norm()*dt,axis))).normalized();
+                truth.push_back({t,next});
+                tracker.update(t,Vec3(3,0,0),imuToCamera(rate));
+                // Whole-interval forecast includes multiple rotation axes and
+                // the source's nonzero world pose. Repeated queries must not
+                // carry state over from the velocity mode's cached operator.
+                bool available=false;
+                const auto actual=tracker.relativeAttitude(start,t+0.008,&available);
+                const Quat expected=initial.conjugate()*next*
+                    Quat(Eigen::AngleAxisd(rate.norm()*0.008,axis));
+                allAvailable=allAvailable&&available;
+                maxError=std::max(maxError,Quat(actual).angularDistance(expected));
+                tracker.relativeVelocityFlow(start,t+0.008);
+                if(truth.size()>20 && i%13==0) {
+                    const size_t a=truth.size()-17,b=truth.size()-3;
+                    const double source=truth[a].time*0.65+truth[a+1].time*0.35;
+                    const double target=truth[b].time*0.6+truth[b+1].time*0.4;
+                    const Quat expectedPast=truth[a].q.slerp(0.35,truth[a+1].q).conjugate()*
+                        truth[b].q.slerp(0.4,truth[b+1].q);
+                    const auto past=tracker.relativeAttitude(source,target,&available);
+                    allAvailable=allAvailable&&available;
+                    maxHistoryError=std::max(maxHistoryError,Quat(past).angularDistance(expectedPast));
+                }
+            }
+        }
+        check(allAvailable,"attitude mode has source history and short display forecast");
+        check(maxError<1e-9,"source-relative attitude direction on noncommuting turns",maxError);
+        check(maxHistoryError<1e-9,"attitude source and target use fractional timestamp interpolation",maxHistoryError);
+        const double last=truth.back().time;
+        const auto reject=[&](double source,double target,const std::string& name) {
+            bool available=true;
+            const auto result=tracker.relativeAttitude(source,target,&available);
+            check(!available && (result-Eigen::Matrix3d::Identity()).norm()==0,name);
+        };
+        reject(start-0.001,last,"attitude rejects missing source history");
+        reject(last,last+0.1001,"attitude rejects forecast beyond 100 ms");
+        reject(last,last-0.001,"attitude rejects reversed interval");
+        reject(std::numeric_limits<double>::quiet_NaN(),last,"attitude rejects non-finite source time");
+        reject(start,std::numeric_limits<double>::infinity(),"attitude rejects non-finite target time");
+        bool available=false;
+        const auto same=tracker.relativeAttitude(last,last,&available);
+        check(available && (same-Eigen::Matrix3d::Identity()).norm()<1e-12,
+              "same source and display time gives identity attitude");
+        tracker.update(last+0.5,Vec3(3,0,0),Vec3::Zero());
+        reject(last,last+0.5,"attitude rejects source across serial outage");
+        tracker.resetHistory();
+        reject(last+0.5,last+0.508,"attitude rejects old clock epoch after reset");
+    }
+    // Velocity mode evolves the spherical velocity field without EKF attitude.
+    // The independent oracle uses exact rotations solely to check that flow.
     {
         const Vec3 rate(12, -20, 25), direction=Vec3(0.2, -0.3, 1).normalized();
         const auto flow=sphericalVelocityStep(rate, 0.1);
@@ -250,6 +316,12 @@ int main() {
         check(Quat(flow).angularDistance(expected)<1e-10 && Quat(flow).angularDistance(Quat::Identity())<0.001,
               "gravity attitude correction is excluded from display velocity flow",
               Quat(flow).angularDistance(Quat::Identity()));
+        bool available=false;
+        const auto attitude=tracker.relativeAttitude(700,700.002,&available);
+        check(available && std::abs(Quat(attitude).angularDistance(Quat::Identity())-absoluteCorrection)<1e-12 &&
+              Quat(attitude).angularDistance(Quat(flow))>0.05,
+              "attitude mode includes EKF gravity correction and differs from velocity mode",
+              Quat(attitude).angularDistance(Quat(flow)));
     }
     {
         PoseTracker tracker;

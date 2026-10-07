@@ -860,7 +860,14 @@ struct VulkanRenderer::Impl {
         push.output[2] = params.theta_max_radians;
         push.output[3] = params.valid_radius_pixels;
         push.texture[0] = float(texture_width); push.texture[1] = float(texture_height);
-        push.texture[2] = (swap_format == VK_FORMAT_B8G8R8A8_SRGB || swap_format == VK_FORMAT_R8G8B8A8_SRGB) ? 1.0f : 0.0f;
+        // Encode small integer flags numerically in the existing float slot,
+        // preserving the 128-byte Vulkan 1.0 push-constant budget. Bit 0 is the
+        // swapchain sRGB flag; bits 1..2 carry the HUD mode (1 or 2). The shader
+        // tests only bit 0 for output encoding, regardless of the selected mode.
+        const unsigned srgb = (swap_format == VK_FORMAT_B8G8R8A8_SRGB ||
+                               swap_format == VK_FORMAT_R8G8B8A8_SRGB) ? 1u : 0u;
+        const unsigned compensation_mode = params.compensation_mode == 1 ? 1u : 2u;
+        push.texture[2] = float(srgb | (compensation_mode << 1u));
         push.texture[3] = std::isfinite(params.brightness_gain) ?
             std::clamp(params.brightness_gain, 0.25f, 16.0f) : 1.0f;
         vkCmdPushConstants(command, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);

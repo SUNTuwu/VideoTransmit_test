@@ -14,13 +14,14 @@ layout(push_constant) uniform Params {
     vec4 distortion; // OpenCV fisheye k1, k2, k3, k4
     vec4 roi; // x, y, actual width, actual height
     vec4 output_params; // tan(horizontal_fov/2), or -1 raw; output_height/width, theta_max, valid_radius
-    vec4 texture_params; // allocation width, allocation height, sRGB swapchain, display gain
+    // z is a numerically encoded integer: bit 0 sRGB, bits 1..2 HUD mode.
+    vec4 texture_params; // allocation width, allocation height, flags, display gain
 } p;
 
 #include "overlay.glsl"
 
 vec3 outputEncoding(vec3 value) {
-    if (p.texture_params.z > 0.5) {
+    if ((uint(p.texture_params.z) & 1u) != 0u) {
         bvec3 low = lessThanEqual(value, vec3(0.04045));
         return mix(pow((value + 0.055) / 1.055, vec3(2.4)), value / 12.92, low);
     }
