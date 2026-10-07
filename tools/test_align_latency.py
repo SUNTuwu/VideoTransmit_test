@@ -5,7 +5,9 @@ import tempfile
 from types import SimpleNamespace
 import cv2
 import numpy as np
-from align_latency import cumulative_gyro, estimate_lag, fit_rotation, interval_gyro, resolve_intrinsics, remove_startup_bias
+from align_latency import (bearing_mask, bearings, cumulative_gyro, estimate_lag,
+                           fit_rotation, interval_gyro, resolve_intrinsics,
+                           remove_startup_bias, validate_fisheye_model)
 
 
 class AlignmentTests(unittest.TestCase):
@@ -28,8 +30,68 @@ class AlignmentTests(unittest.TestCase):
             args = SimpleNamespace(config=str(config), fx=None, fy=40., cx=0., cy=None, fov=210.)
             report = resolve_intrinsics(args, 160, 120)
             self.assertEqual((args.fx, args.fy, args.cx, args.cy), (37., 40., 0., 60.))
-            self.assertTrue(report["nonzero_distortion_ignored"])
+            self.assertFalse(report["nonzero_distortion_ignored"])
+            self.assertEqual(args.k, (.1, 0., 0., 0.))
+            self.assertEqual(report["model"], "opencv_fisheye")
             self.assertEqual(report["recorded_width"], 160)
+
+    def test_nonzero_distortion_matches_opencv_projection(self):
+        # OpenCV is an independent forward-projection oracle in its front
+        # hemisphere. Use different fx/fy and an off-center principal point.
+        points = np.array([[.2, -.1, 1.], [-.7, .4, 1.], [2., 1., 1.], [0., 0., 1.]])
+        coefficients = np.array([.12, -.015, .002, -.0001])
+        camera_matrix = np.array([[41., 0., 73.], [0., 39., 62.], [0., 0., 1.]])
+        projected, _ = cv2.fisheye.projectPoints(points.reshape(-1, 1, 3), np.zeros(3),
+                                                np.zeros(3), camera_matrix, coefficients)
+        actual = bearings(projected, 160, 120, 41., 39., 73., 62., coefficients, np.deg2rad(105.))
+        expected = points / np.linalg.norm(points, axis=1, keepdims=True)
+        np.testing.assert_allclose(actual, expected, atol=2e-12)
+
+    def test_distorted_inverse_keeps_rear_hemisphere_above_90_degrees(self):
+        theta = np.deg2rad([0., 30., 80., 90., 95., 104.9])
+        azimuth = np.array([0., .3, -.6, 1.2, -2., 2.4])
+        k1, k2, k3, k4 = .1, -.01, .001, -.00001
+        rho = theta + k1 * theta**3 + k2 * theta**5 + k3 * theta**7 + k4 * theta**9
+        pixels = np.column_stack([73. + 40. * rho * np.cos(azimuth),
+                                  61. + 39. * rho * np.sin(azimuth)])
+        expected = np.column_stack([np.sin(theta) * np.cos(azimuth),
+                                    np.sin(theta) * np.sin(azimuth), np.cos(theta)])
+        actual = bearings(pixels, 160, 120, 40., 39., 73., 61.,
+                          (k1, k2, k3, k4), np.deg2rad(105.))
+        np.testing.assert_allclose(actual, expected, atol=2e-12)
+        self.assertTrue(np.all(actual[-2:, 2] < 0))
+        np.testing.assert_allclose(np.linalg.norm(actual, axis=1), 1., atol=2e-12)
+
+    def test_invalid_or_folded_lens_models_are_rejected(self):
+        # The derivative 1 - 3u + 2u^2 has positive endpoints here, but its
+        # interior minimum is negative. An endpoints-only check would miss it.
+        for coefficients, theta_max in [((-1., .4, 0., 0.), 1.5),
+                                         ((float("nan"), 0., 0., 0.), 1.),
+                                         ((1e308, 0., 0., 0.), 1.),
+                                         ((0., 0., 0., 0.), 0.),
+                                         ((0., 0., 0., 0.), np.pi + .01)]:
+            with self.subTest(coefficients=coefficients, theta_max=theta_max):
+                with self.assertRaises(ValueError):
+                    validate_fisheye_model(coefficients, theta_max)
+
+    def test_angular_support_and_optical_circle_filter_points(self):
+        pixels = np.array([[50., 50.], [90., 50.], [101., 50.], [50., np.nan]])
+        np.testing.assert_array_equal(
+            bearing_mask(pixels, 40., 40., 50., 50., (0., 0., 0., 0.), 1.2),
+            [True, True, False, False])
+        np.testing.assert_array_equal(
+            bearing_mask(pixels, 40., 40., 50., 50., (0., 0., 0., 0.), 1.2, 30.),
+            [True, False, False, False])
+        with self.assertRaises(ValueError):
+            bearings(pixels[2:3], 100, 100, 40., 40., 50., 50., theta_max=1.2)
+
+    def test_zero_distortion_retains_equidistant_rays(self):
+        pixels = np.array([[80., 60.], [112., 76.], [48., 81.]])
+        xy = (pixels - [80., 60.]) / [40., 39.]
+        theta = np.linalg.norm(xy, axis=1)
+        scale = np.sinc(theta / np.pi)
+        expected = np.column_stack([xy * scale[:, None], np.cos(theta)])
+        np.testing.assert_allclose(bearings(pixels, 160, 120, 40., 39., 80., 60.), expected, atol=1e-14)
 
     def setUp(self):
         self.times = np.arange(0., 20., .002)

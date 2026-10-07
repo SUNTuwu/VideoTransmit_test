@@ -90,6 +90,18 @@ int main(int argc, char** argv) {
 
         renderer.upload(full);
         capture("full");
+        // Windows RGB32 stores B,G,R,X. Exercise the sampled-view swizzle with
+        // deliberately zero alpha and verify a same-size return to RGBA too.
+        auto bgra_full = full;
+        bgra_full.pixel_format = PixelFormat::Bgra8;
+        for (std::size_t i = 0; i < bgra_full.pixels.size(); i += 4) {
+            std::swap(bgra_full.pixels[i], bgra_full.pixels[i + 2]);
+            bgra_full.pixels[i + 3] = 0;
+        }
+        renderer.upload(bgra_full);
+        capture("bgra_full");
+        renderer.upload(full);
+        capture("rgba_after_bgra");
         for (int i = 0; i < 60; ++i) draw();
 
         RgbaFrame crop;
@@ -121,6 +133,21 @@ int main(int argc, char** argv) {
             after_roi.uploaded_bytes != before_roi.uploaded_bytes + 700 * 600 * 4)
             throw std::runtime_error("Direct ROI waited for drawing or uploaded incorrect bytes");
         capture("strided_roi");
+
+        auto bgra_padded = padded;
+        for (int y = 0; y < 960; ++y)
+            for (int x = 0; x < 1280; ++x) {
+                auto* pixel = bgra_padded.data() + std::size_t(y) * padded_stride + x * 4;
+                std::swap(pixel[0], pixel[2]);
+                pixel[3] = 0;
+            }
+        renderer.upload_roi(1280, 960, 290, 180, 700, 600,
+                            bgra_padded.data(), padded_stride, 30, PixelFormat::Bgra8);
+        // Upload must own staging bytes even while the transfer is in flight.
+        std::fill(bgra_padded.begin(), bgra_padded.end(), 0);
+        capture("bgra_strided_roi");
+        renderer.upload_roi(1280, 960, 290, 180, 700, 600,
+                            padded.data(), padded_stride, 31, PixelFormat::Rgba8);
 
         // Invalid stride/coordinates must fail before reading caller memory.
         int invalid_roi_rejections = 0;
@@ -215,6 +242,13 @@ int main(int argc, char** argv) {
         auto raw_pixels = raw_source(1280, 640);
         raw_renderer.upload_full_frame(1280, 640, raw_pixels.data(), 11);
         raw_capture("raw_landscape");
+        auto raw_bgra = raw_pixels;
+        for (std::size_t i = 0; i < raw_bgra.size(); i += 4) {
+            std::swap(raw_bgra[i], raw_bgra[i + 2]);
+            raw_bgra[i + 3] = 0;
+        }
+        raw_renderer.upload_full_frame(1280, 640, raw_bgra.data(), 13, PixelFormat::Bgra8);
+        raw_capture("raw_bgra_landscape");
         raw_renderer.wait_for_frame();
         if (!raw_renderer.frame_ready())
             throw std::runtime_error("Raw frame was not ready after waiting for it");
@@ -237,6 +271,9 @@ int main(int argc, char** argv) {
         capture("primary_after_raw_close");
         renderer.wait_for_frame();
         const auto stats = renderer.stats();
+        if (!(stats.last_submit_host_seconds > 0 &&
+              stats.last_present_return_host_seconds >= stats.last_submit_host_seconds))
+            throw std::runtime_error("Renderer submission/present host timestamps are invalid");
         // Include any validation errors from resource destruction in the report.
         renderer.shutdown();
         const auto validation_errors = renderer.stats().validation_errors;

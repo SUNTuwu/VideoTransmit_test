@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pixel_format.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -13,14 +15,19 @@ double cameraSteadySeconds();
 struct CameraFrame {
     int width = 0;
     int height = 0;
+    // Tightly packed, logical top row first. Name retained for compatibility;
+    // byte order is pixelFormat (Windows RGB32 uses Bgra8).
     std::vector<std::uint8_t> rgba;
+    imu_demo::PixelFormat pixelFormat = imu_demo::PixelFormat::Rgba8;
     std::uint64_t sequence = 0;
     double hostReceiptSeconds = 0;
+    // Immediately before this immutable frame is published to latest().
+    double hostPublishSeconds = 0;
     // Native driver/media timestamp; its epoch is NOT the host steady epoch.
     // Neither this nor receipt time is a verified sensor exposure timestamp.
     double sourceTimestampSeconds = 0;
     bool sourceTimestampValid = false;
-    // Windows RGB32 path: allocation plus CPU channel conversion/copy only.
+    // Windows RGB32 path: pool lookup plus CPU byte copy (first use allocates).
     // Excludes driver/MF decoding, buffer locking, and GPU upload; -1 if unmeasured.
     double rgbaCopyMs = -1;
 };

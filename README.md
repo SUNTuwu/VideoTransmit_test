@@ -1,6 +1,6 @@
 # IMU 鱼眼低延迟图传 Demo
 
-ESP32-C3 + MPU6050（固件支持 500 / 1000 Hz）→ USB 异步接收 → 零偏估计 / 角速度 → 每张源图独立的球面速度场 → Vulkan 单次鱼眼去畸变 / 重投影。JR1300 USB 相机独立采集，当前默认高清档：2592×1944 输入（请求 30 fps、实测约 25 fps）、2560×1920 输出、90°水平视野、60 Hz 提交。真实验收见 [docs/acceptance.md](docs/acceptance.md) 和 [高清档记录](docs/resolution.md)。
+ESP32-C3 + MPU6050（固件支持 500 / 1000 Hz）→ USB 异步接收 → 零偏估计 / 角速度 → 每张源图独立的球面速度场 → Vulkan 单次鱼眼去畸变 / 重投影。JR1300 USB 相机独立采集，当前默认高清档：2592×1944 输入（请求 30 fps、新版短时实测约 30 fps）、2560×1920 输出、90°水平视野、120 Hz 有界提交（屏幕仍为 60 Hz）。真实验收见 [docs/acceptance.md](docs/acceptance.md) 和 [高清档记录](docs/resolution.md)。
 
 ## Windows 快速运行
 
@@ -26,12 +26,23 @@ powershell -ExecutionPolicy Bypass -File scripts/run_demo.ps1 -Synthetic -Valida
 
 | 启动档位 | 相机请求 | 输出 | 显示提交目标 |
 |---|---|---|---|
-| Detail（默认） | 2592×1944 / 请求 30 fps，实测约 25 fps | 2560×1920 | 60 Hz |
+| Detail（默认） | 2592×1944 / 请求 30 fps，新版短时实测约 30 fps | 2560×1920 | 120 Hz |
 | MaxSource | 4032×3024 / 10 fps | 2560×1920 | 60 Hz |
 | Balanced | 2592×1944 / 30 fps | 1280×960 | 60 Hz |
 | Fast | 640×480 / 优先最高帧率 | 640×480 | 60 Hz |
 
 实时姿态每次显示都由最新 IMU 计算，相机 10 fps 不会限制重投影到 10 fps。`--max-frame-age-ms` 默认 500，仅控制保留图像超时；IMU 短时预测仍限制在 100 ms 以内。图像自身运动、曝光拖影和新出现的遮挡仍需要真实新帧。窗口标题和 CSV 显示实际 framebuffer 尺寸，手动调整窗口会改变输出像素数。
+
+## 鱼眼镜头标定与新版低延迟运行
+
+```powershell
+# 9x6 是内角点数量；SquareMm 是打印后实际测量的格长
+powershell -ExecutionPolicy Bypass -File scripts/calibrate_fisheye.ps1 -Profile Detail -Cols 9 -Rows 6 -SquareMm 25
+# 新版默认120 Hz提交，T可切换60/120/180；保留最近实机微调值启动
+powershell -ExecutionPolicy Bypass -File scripts/run_demo.ps1 -Profile Detail -RenderHz 120 -PredictionMs 15 -Brightness 4
+```
+
+标定窗口空格保存一张，收集20–35张不同位置/倾斜棋盘，C求解，Esc保留图片退出。合格结果写入 `config/lens-detail.cfg`，demo及时间标定脚本自动加载。完整打印、离线重算、设备选择及210°边缘限制见 [鱼眼标定说明](docs/fisheye-calibration.md)。新版相机链路改变后，应重新做下面的时间标定；旧208 ms不能假定仍适用。镜头标定可以后续再做。
 
 ## 单独标定相机与 IMU 时间
 
@@ -49,7 +60,7 @@ powershell -ExecutionPolicy Bypass -File scripts/calibrate_latency.ps1 -Profile 
 
 当前使用手动标称 3.90625 ms 曝光、增益 15；短曝光下已重新标定，Detail 档最新有效图像时差从 `config/latency-detail.cfg` 加载。亮度比较、控制命令和限制见 [曝光试验记录](docs/exposure.md)。1 kHz IMU、球面速度补偿及异步 GPU 的实测见 [优化验收记录](docs/optimization.md)。
 
-默认同时打开独立的 `RAW CAMERA` 原始相机窗口：完整显示解码后的鱼眼画面（包括黑边），只做等比例缩放和相同的显示亮度调整，不做去畸变、IMU 补偿或补帧。它共用主窗口的相机采集，按新相机帧更新；主窗口继续以 60 Hz 为目标重投影。原始窗口默认不超过 960×720，可拖动和调整大小。关闭它不影响主窗口，按 **V** 可重新打开；原始窗口中的 **ESC** 只关闭原始窗口，主窗口中的 **ESC** 退出程序。对照窗口会增加整帧 GPU 上传和绘制开销，测量单窗口性能或在嵌入式平台运行时可用 `--no-raw-preview` / 脚本 `-NoRawPreview` 关闭。
+默认同时打开独立的 `RAW CAMERA` 原始相机窗口：完整显示解码后的鱼眼画面（包括黑边），只做等比例缩放和相同的显示亮度调整，不做去畸变、IMU 补偿或补帧。它共用主窗口的相机采集，按新相机帧更新；主窗口默认以 120 Hz 为目标重投影，屏幕刷新率不变。原始窗口默认不超过 960×720，可拖动和调整大小。关闭它不影响主窗口，按 **V** 可重新打开；原始窗口中的 **ESC** 只关闭原始窗口，主窗口中的 **ESC** 退出程序。对照窗口会增加整帧 GPU 上传和绘制开销，测量单窗口性能或在嵌入式平台运行时可用 `--no-raw-preview` / 脚本 `-NoRawPreview` 关闭。
 
 补偿预览左上角显示 `BRIGHT`（画面亮度）、`CAM AGE`（源图拍摄到收到的估计时差）、`PRED`（预测提前量）、`GAIN`（相机硬件增益）和 `MODE`（补偿解算方式）。默认使用 **2 ATTITUDE 姿态角方式**。单击任一预览使窗口获得键盘焦点后：
 
@@ -60,7 +71,8 @@ powershell -ExecutionPolicy Bypass -File scripts/calibrate_latency.ps1 -Profile 
 | Shift + ← / → | 显示姿态预测提前量，范围 0–100 ms | ±5 ms |
 | − / ＋（也支持 `=` 和小键盘） | 相机硬件增益，当前设备范围 0–15 | ±1 档 |
 | V | 打开 / 关闭原始相机对照窗口 | — |
-| U | 60 Hz 节拍 / 解除渲染提交帧率限制 | — |
+| T | 按 60 → 120 → 180 → 60 Hz 切换有界渲染提交率 | — |
+| U | 当前目标节拍 / 解除渲染提交帧率限制 | — |
 | 1（含小键盘） | 切换到球面角速度方式 `VELOCITY` | — |
 | 2（含小键盘） | 切换到原姿态角方式 `ATTITUDE`（默认） | — |
 
@@ -81,7 +93,7 @@ powershell -ExecutionPolicy Bypass -File scripts/calibrate_latency.ps1 -Profile 
 - 两种模式共用 MCU / 主机时钟对齐、EKF 零偏和不确定性估计。模式 2 保持最新原始读数减零偏的短时预测；模式 1 的独立速率 KF 滤波原始角速度，查询历史 / 未来时统一扣除当前零偏。其滤波状态不参与模式 2 的姿态、安装偏移修正或重力更新。模式 1 更平滑但可能更滞后：指定 1 kHz 合成阶跃中约 15 ms 达到 90%；详情见 [角速度估计与采样率](docs/kalman-rate.md)。
 - 单个输出像素：针孔视线 → 所选模式的目标到源图映射 → 鱼眼 `atan2` 和四项多项式 → 双线性采样。一遍 fragment shader 同时完成去畸变与补偿，无需先遍历原始鱼眼黑边。这里镜头投影的 `atan2` 用来确定光学采样位置。
 - 捕获线程保留最新原帧；主窗口直接把 ROI 各行复制到持久 staging，省去临时裁剪向量。独立上传 command/fence 允许 CPU 计算与 GPU 传输重叠；同一 GPU 队列用屏障保证纹理读写顺序，最多一个绘制和一个上传在途。先等待 / 获取显示图像，再读取最新 IMU 速度场并提交绘制；若等待期间突然转动越出 ROI，则补传完整源图保护边缘。
-- `--uncapped` 或脚本 `-Uncapped` 解除 CPU 的 60 Hz 节拍限制，也可按 U 切换。窗口标题的 `render ... fps` 是渲染提交率，不是屏幕刷新率；MAILBOX 支持时优先保留最新呈现内容，不通过增加旧帧队列来提高占用率。此模式用于低延迟 / 性能测试，会增加功耗；默认仍使用 60 Hz 节拍。原始对照窗口只随相机新帧更新。
+- `--uncapped` 或脚本 `-Uncapped` 解除 CPU 的有界节拍限制，也可按 U 切换。窗口标题的 `submit ... fps` 是渲染提交率，不是屏幕刷新率；MAILBOX 支持时优先保留最新呈现内容，不通过增加旧帧队列来提高占用率。此模式用于低延迟 / 性能测试，会增加功耗；Detail 默认使用 120 Hz 有界节拍，其他档位按配置；`-RenderHz 60` 可比较原节拍。原始对照窗口只随相机新帧更新。
 - 输出重投影不能生成新曝光内容、恢复遮挡或补偿物体自身运动。没有磁力计的 MPU6050 绝对航向不可观，短时间相对旋转可用，长期 yaw 会漂移。平移跟踪不靠两次积分假装实现。
 
 `config/default.cfg` 支持标定分辨率、`fx/fy/cx/cy`、OpenCV fisheye `k1..k4`、`theta_max_deg`、有效圆半径和视野角。默认等距投影和图像水平直径估算仅用于演示；210°有切边镜头必须标定后评价边缘几何质量。
@@ -98,7 +110,7 @@ ctest --test-dir build --output-on-failure
 ./build/imu_fisheye --port /dev/ttyACM0
 ```
 
-目前 USB 解码 / RGBA 转换和 ROI 行复制在 CPU，零偏滤波和三个基向量的速度流映射也在 CPU（小状态计算不适合为此增加 GPU 往返）。目标 RK3588 应进一步改成 V4L2/MPP + DMA-BUF 导入 NV12，shader 直接采 Y/UV，实现少拷贝；需按实际驱动扩展能力落地，当前不宣称零拷贝。渲染设计见 [docs/rendering.md](docs/rendering.md)。
+目前 USB 解码和 ROI 行复制在 CPU；Windows 保留解码器 BGRA 字节并复用相机缓冲，色序由 Vulkan image view 映射，零偏滤波和三个基向量的速度流映射也在 CPU（小状态计算不适合为此增加 GPU 往返）。目标 RK3588 应进一步改成 V4L2/MPP + DMA-BUF 导入 NV12，shader 直接采 Y/UV，实现少拷贝；需按实际驱动扩展能力落地，当前不宣称零拷贝。渲染设计见 [docs/rendering.md](docs/rendering.md)。
 
 本版仅一个鱼眼，球心为该相机光心。双鱼眼扩展限定两个相机、间距≤30 cm，公共球心取两光心中点；可把各镜头外参、源图时间、畸变参数分别传入同一球面方向采样，按有效视野选镜头并混合接缝。无深度时有限距离物体的视差无法靠同球投影消除，不能保证近物体无接缝。
 

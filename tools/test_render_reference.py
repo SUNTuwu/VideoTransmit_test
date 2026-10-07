@@ -81,8 +81,11 @@ def expected_raw_pixel(x, y, source_width, source_height, brightness_gain=1.0):
 def compare(directory, tolerance):
     configurations = (
         ("full", 0.0, (0, 0, 0, 0), False, 0, 1.0),
+        ("bgra_full", 0.0, (0, 0, 0, 0), False, 0, 1.0),
+        ("rgba_after_bgra", 0.0, (0, 0, 0, 0), False, 0, 1.0),
         ("crop", 0.0, (0, 0, 0, 0), True, 0, 1.0),
         ("strided_roi", 0.0, (0, 0, 0, 0), True, 0, 1.0),
+        ("bgra_strided_roi", 0.0, (0, 0, 0, 0), True, 0, 1.0),
         ("rotate", 0.4, (0, 0, 0, 0), True, 0, 1.0),
         ("async_latest", 0.4, (0, 0, 0, 0), True, 0, 1.0),
         ("polynomial", 0.4, (0.02, -0.003, 0.0002, -0.00001), False, 455, 1.0),
@@ -130,8 +133,13 @@ def compare(directory, tolerance):
     report["newest_async_upload_matches_reference"] = images["async_latest"] == images["rotate"]
     report["passed"] &= report["strided_roi_matches_packed_roi"]
     report["passed"] &= report["newest_async_upload_matches_reference"]
+    report["bgra_matches_rgba"] = (
+        images["bgra_full"] == images["full"] == images["rgba_after_bgra"]
+        and images["bgra_strided_roi"] == images["crop"])
+    report["passed"] &= report["bgra_matches_rgba"]
     for name, width, height, gain in (
             ("raw_landscape", 1280, 640, 1.0),
+            ("raw_bgra_landscape", 1280, 640, 1.0),
             ("raw_gain_double", 1280, 640, 2.0),
             ("raw_portrait", 160, 320, 1.0)):
         pixels = read_ppm(directory / f"{name}.ppm")

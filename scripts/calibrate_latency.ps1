@@ -1,13 +1,19 @@
 param(
     [double]$Seconds=20,
     [ValidateSet('Detail','Balanced','Fast','MaxSource')][string]$Profile='Detail',
-    [switch]$Interactive
+    [switch]$Interactive,
+    [string]$LensConfig=''
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $env:PATH='C:\msys64\mingw64\bin;'+$env:PATH
 Set-Location -LiteralPath $root
 $profileName=$Profile.ToLowerInvariant()
+$lensFile=if($LensConfig) { $LensConfig } else { 'config/lens-'+$profileName+'.cfg' }
+if($LensConfig -and -not (Test-Path -LiteralPath $lensFile)) { throw "Lens config not found: $lensFile" }
+$intrinsicsFile=if(Test-Path -LiteralPath $lensFile) { $lensFile } else { 'config/default.cfg' }
+$localPython=Join-Path $root '.tools/python'
+if(Test-Path -LiteralPath $localPython) { $env:PYTHONPATH=$localPython+[IO.Path]::PathSeparator+$env:PYTHONPATH }
 $stamp=[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
 $prefix='artifacts/sync-'+$profileName+'-'+$stamp
 $exe=Join-Path $root 'build/imu_fisheye.exe'
@@ -40,13 +46,14 @@ foreach($demoProcess in @(Get-Process imu_fisheye -ErrorAction SilentlyContinue)
 Write-Host 'Starting recorder. Keep still until the first 2 seconds have elapsed.'
 & (Join-Path $root 'build/imu_fisheye.exe') --config config/default.cfg --config ('config/'+$profileName+'.cfg') --record-sync $prefix --seconds $Seconds
 if($LASTEXITCODE -ne 0){throw 'Recording failed'}
-py -3.13 tools/align_latency.py $prefix --config config/default.cfg --output ('config/latency-'+$profileName+'.cfg')
+py -3.13 tools/align_latency.py $prefix --config $intrinsicsFile --output ('config/latency-'+$profileName+'.cfg')
 $analysisExit=$LASTEXITCODE
 if($Interactive) {
     if($analysisExit -eq 0) { Write-Host 'Calibration accepted. Restarting preview with the measured delay.' -ForegroundColor Green }
     else { Write-Host 'Calibration rejected. No measured setting was changed. Check the report and retry.' -ForegroundColor Yellow }
     Write-Host ('Report: '+$prefix+'.latency.json')
     $previewArgs=@('--config','config/default.cfg','--config',('config/'+$profileName+'.cfg'))
+    if(Test-Path -LiteralPath $lensFile) { $previewArgs+=@('--config',$lensFile) }
     $latencyFile='config/latency-'+$profileName+'.cfg'
     if(Test-Path -LiteralPath $latencyFile) { $previewArgs+=@('--config',$latencyFile) }
     Start-Process -FilePath $exe -ArgumentList $previewArgs -WorkingDirectory $root -WindowStyle Hidden | Out-Null

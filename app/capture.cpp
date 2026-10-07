@@ -85,7 +85,34 @@ struct CameraCapture::Impl {
     // never hold mutex, so neither rendering nor sample delivery waits on them.
     std::mutex controlMutex;
     std::shared_ptr<const CameraFrame> frame;
+    // Returning a frame from its shared_ptr deleter creates an explicit mutex
+    // handoff from its final reader to the producer. No use_count polling or
+    // writes into buffers still referenced by rendering/recorders are needed.
+    struct FramePool {
+        std::mutex mutex;
+        std::vector<std::unique_ptr<CameraFrame>> available;
+    };
+    std::shared_ptr<FramePool> framePool = std::make_shared<FramePool>();
     std::uint64_t sequence = 0;
+    std::shared_ptr<CameraFrame> acquireFrame() {
+        std::unique_ptr<CameraFrame> next;
+        {
+            std::lock_guard<std::mutex> lock(framePool->mutex);
+            if (!framePool->available.empty()) {
+                next = std::move(framePool->available.back());
+                framePool->available.pop_back();
+            }
+        }
+        if (!next) next = std::make_unique<CameraFrame>();
+        // The deleter keeps pool state alive even when the reader outlives
+        // CameraCapture. Only three idle buffers are retained; busy consumers
+        // never block capture waiting for a frame to become available.
+        return std::shared_ptr<CameraFrame>(next.release(), [pool = framePool](CameraFrame* value) {
+            std::unique_ptr<CameraFrame> returned(value);
+            std::lock_guard<std::mutex> lock(pool->mutex);
+            if (pool->available.size() < 3) pool->available.push_back(std::move(returned));
+        });
+    }
     void failure(const std::string& message) {
         std::lock_guard<std::mutex> lock(mutex);
         error = message;
@@ -96,6 +123,7 @@ struct CameraCapture::Impl {
     }
     void publish(std::shared_ptr<CameraFrame> next) {
         next->sequence = ++sequence;
+        next->hostPublishSeconds = cameraSteadySeconds();
         std::atomic_store(&frame, std::shared_ptr<const CameraFrame>(std::move(next)));
     }
     void run(CameraOptions options);
@@ -340,26 +368,27 @@ void CameraCapture::Impl::sample(HRESULT status, DWORD flags, LONGLONG timestamp
             bool locked = locked2d || SUCCEEDED(buffer->Lock(&pixels, nullptr, &length));
             if (locked) {
                 const double copyStart = cameraSteadySeconds();
-                auto next = std::make_shared<CameraFrame>();
+                auto next = acquireFrame();
                 next->width = format.width; next->height = format.height;
+                next->pixelFormat = imu_demo::PixelFormat::Bgra8;
                 next->hostReceiptSeconds = receipt;
                 next->sourceTimestampSeconds = double(timestamp) * 1e-7;
                 next->sourceTimestampValid = true;
                 next->rgba.resize(size_t(next->width) * next->height * 4);
                 const size_t required = size_t(std::abs(rowPitch)) * (next->height - 1) + size_t(next->width) * 4;
-                if (locked2d || length >= required) {
+                if (std::abs(rowPitch) >= next->width * 4 && (locked2d || length >= required)) {
                     // IMF2DBuffer::Lock2D returns logical top row even for a negative
                     // stride. Plain IMFMediaBuffer exposes the allocation start.
                     const BYTE* first = pixels;
                     if (!locked2d && rowPitch < 0) first += size_t(-rowPitch) * (next->height - 1);
-                    for (int y = 0; y < next->height; ++y) {
-                        const BYTE* src = first + ptrdiff_t(y) * rowPitch;
-                        uint8_t* dst = next->rgba.data() + size_t(y) * next->width * 4;
-                        for (int x = 0; x < next->width; ++x) {
-                            dst[x * 4] = src[x * 4 + 2]; dst[x * 4 + 1] = src[x * 4 + 1];
-                            dst[x * 4 + 2] = src[x * 4]; dst[x * 4 + 3] = 255;
-                        }
-                    }
+                    // Keep the decoder's BGRA bytes. Vulkan's image-view swizzle
+                    // handles channel order without a CPU pixel-conversion pass.
+                    const size_t rowBytes = size_t(next->width) * 4;
+                    if (rowPitch == next->width * 4)
+                        std::memcpy(next->rgba.data(), first, rowBytes * next->height);
+                    else for (int y = 0; y < next->height; ++y)
+                        std::memcpy(next->rgba.data() + size_t(y) * rowBytes,
+                                    first + ptrdiff_t(y) * rowPitch, rowBytes);
                     next->rgbaCopyMs = (cameraSteadySeconds() - copyStart) * 1000;
                     publish(std::move(next));
                 } else failure("Camera RGB32 buffer is shorter than negotiated dimensions");
@@ -654,7 +683,7 @@ void CameraCapture::Impl::run(CameraOptions options) {
         }
         if (!have) continue;
         const double receipt = cameraSteadySeconds();
-        auto next = std::make_shared<CameraFrame>();
+        auto next = acquireFrame();
         next->width = format.width; next->height = format.height;
         next->hostReceiptSeconds = receipt;
         next->sourceTimestampSeconds = double(newest.timestamp.tv_sec) + double(newest.timestamp.tv_usec) * 1e-6;

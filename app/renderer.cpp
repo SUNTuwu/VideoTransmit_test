@@ -27,6 +27,9 @@ using CpuClock = std::chrono::steady_clock;
 double elapsed_ms(CpuClock::time_point start) {
     return std::chrono::duration<double, std::milli>(CpuClock::now() - start).count();
 }
+double host_seconds() {
+    return std::chrono::duration<double>(CpuClock::now().time_since_epoch()).count();
+}
 
 void acquire_glfw() {
     if (glfw_renderer_users == 0 && !glfwInit())
@@ -114,6 +117,7 @@ struct VulkanRenderer::Impl {
     VkImageView texture_view = VK_NULL_HANDLE;
     VkDeviceMemory texture_memory = VK_NULL_HANDLE;
     int texture_width = 0, texture_height = 0;
+    PixelFormat texture_pixel_format = PixelFormat::Rgba8;
     bool texture_initialized = false;
     int roi_x = 0, roi_y = 0, roi_width = 1, roi_height = 1;
 
@@ -418,11 +422,17 @@ struct VulkanRenderer::Impl {
         check(vkCreateSampler(device, &sample, nullptr, &sampler), "vkCreateSampler");
     }
 
-    VkImageView make_view(VkImage image, VkFormat format) {
+    VkImageView make_view(VkImage image, VkFormat format,
+                          PixelFormat pixel_format = PixelFormat::Rgba8) {
         VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         info.image = image;
         info.viewType = VK_IMAGE_VIEW_TYPE_2D;
         info.format = format;
+        // Source images use portable RGBA8 storage. Interpret BGRA memory via
+        // the sampled view, without a CPU conversion or shader branch/pass.
+        if (pixel_format == PixelFormat::Bgra8)
+            info.components = {VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G,
+                               VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE};
         info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         info.subresourceRange.levelCount = 1;
         info.subresourceRange.layerCount = 1;
@@ -442,8 +452,9 @@ struct VulkanRenderer::Impl {
         texture_initialized = false;
     }
 
-    void ensure_texture(int width, int height) {
-        if (texture_width == width && texture_height == height) return;
+    void ensure_texture(int width, int height, PixelFormat pixel_format) {
+        if (texture_width == width && texture_height == height &&
+            texture_pixel_format == pixel_format) return;
         // Descriptor/image replacement must wait for every use of the old image.
         wait_for_frame();
         wait_for_upload();
@@ -470,9 +481,10 @@ struct VulkanRenderer::Impl {
         allocation.memoryTypeIndex = memory_type(requirements.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         check(vkAllocateMemory(device, &allocation, nullptr, &texture_memory), "vkAllocateMemory(texture)");
         check(vkBindImageMemory(device, texture_image, texture_memory, 0), "vkBindImageMemory");
-        texture_view = make_view(texture_image, VK_FORMAT_R8G8B8A8_UNORM);
+        texture_view = make_view(texture_image, VK_FORMAT_R8G8B8A8_UNORM, pixel_format);
         texture_width = width;
         texture_height = height;
+        texture_pixel_format = pixel_format;
         VkDescriptorImageInfo descriptor{sampler, texture_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         write.dstSet = descriptor_set;
@@ -485,7 +497,10 @@ struct VulkanRenderer::Impl {
 
     void upload_pixels(int width, int height, int full_width, int full_height,
                        int x, int y, const std::uint8_t* pixels,
-                       std::size_t row_stride, std::uint64_t sequence) {
+                       std::size_t row_stride, std::uint64_t sequence,
+                       PixelFormat pixel_format) {
+        if (pixel_format != PixelFormat::Rgba8 && pixel_format != PixelFormat::Bgra8)
+            throw std::invalid_argument("Unsupported source pixel byte order");
         if (width <= 0 || height <= 0 || x < 0 || y < 0 || !pixels ||
             width > full_width || height > full_height ||
             x > full_width - width || y > full_height - height ||
@@ -502,7 +517,7 @@ struct VulkanRenderer::Impl {
         // while the CPU copies a new ROI. A queue barrier orders texture access.
         wait_for_upload();
         // Allocate once at sensor size. Varying ROI dimensions do not reallocate.
-        ensure_texture(full_width, full_height);
+        ensure_texture(full_width, full_height, pixel_format);
         const auto maximum_bytes = VkDeviceSize(full_width) * VkDeviceSize(full_height) * 4;
         ensure_buffer(staging, maximum_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         const auto copy_start = CpuClock::now();
@@ -570,7 +585,7 @@ struct VulkanRenderer::Impl {
             throw std::invalid_argument("Invalid tightly packed RGBA storage");
         upload_pixels(frame.width, frame.height, full_width, full_height,
                       frame.roi_x, frame.roi_y, frame.pixels.data(),
-                      std::size_t(frame.width) * 4, frame.sequence);
+                      std::size_t(frame.width) * 4, frame.sequence, frame.pixel_format);
     }
 
     void create_pipeline() {
@@ -901,6 +916,7 @@ struct VulkanRenderer::Impl {
         submit.commandBufferCount = 1; submit.pCommandBuffers = &command;
         submit.signalSemaphoreCount = 1; submit.pSignalSemaphores = &present_ready[image_index];
         check(vkResetFences(device, 1, &fence), "vkResetFences");
+        stats.last_submit_host_seconds = host_seconds();
         check(vkQueueSubmit(queue, 1, &submit, fence), "vkQueueSubmit");
         image_acquired = false;
         query_pending = query_pool != VK_NULL_HANDLE;
@@ -911,6 +927,7 @@ struct VulkanRenderer::Impl {
         present.pImageIndices = &image_index;
         const auto present_start = CpuClock::now();
         const auto result = vkQueuePresentKHR(queue, &present);
+        stats.last_present_return_host_seconds = host_seconds();
         stats.cpu_present_ms += elapsed_ms(present_start);
         if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) resized = true;
         else check(result, "vkQueuePresentKHR");
@@ -999,18 +1016,19 @@ void VulkanRenderer::upload(const RgbaFrame& frame) {
 }
 void VulkanRenderer::upload_full_frame(int width, int height,
                                        const std::uint8_t* rgba,
-                                       std::uint64_t sequence) {
+                                       std::uint64_t sequence, PixelFormat format) {
     if (!impl_->device) throw std::logic_error("Renderer is not initialized");
     if (width <= 0 || height <= 0 || !rgba ||
         std::uint64_t(width) * std::uint64_t(height) * 4 >
             std::numeric_limits<std::size_t>::max())
         throw std::invalid_argument("Invalid tightly packed full RGBA frame");
     impl_->upload_pixels(width, height, width, height, 0, 0, rgba,
-                         std::size_t(width) * 4, sequence);
+                         std::size_t(width) * 4, sequence, format);
 }
 void VulkanRenderer::upload_roi(int full_width, int full_height, int x, int y,
                                int width, int height, const std::uint8_t* rgba,
-                               std::size_t row_stride_bytes, std::uint64_t sequence) {
+                               std::size_t row_stride_bytes, std::uint64_t sequence,
+                               PixelFormat format) {
     if (!impl_->device) throw std::logic_error("Renderer is not initialized");
     if (full_width <= 0 || full_height <= 0 || width <= 0 || height <= 0 ||
         x < 0 || y < 0 || !rgba || width > full_width || height > full_height ||
@@ -1023,7 +1041,7 @@ void VulkanRenderer::upload_roi(int full_width, int full_height, int x, int y,
         throw std::invalid_argument("Invalid full-image stride / ROI dimensions");
     impl_->upload_pixels(width, height, full_width, full_height, x, y,
         rgba + std::size_t(y) * row_stride_bytes + std::size_t(x) * 4,
-        row_stride_bytes, sequence);
+        row_stride_bytes, sequence, format);
 }
 bool VulkanRenderer::prepare_frame(bool nonblocking) {
     return impl_->prepare_frame(nonblocking);

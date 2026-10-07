@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pixel_format.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -10,12 +12,13 @@
 
 namespace imu_demo {
 
-// Tightly packed RGBA8, top row first. Intrinsics always use full-image pixels.
+// Tightly packed 4-byte pixels, top row first. Intrinsics use full-image pixels.
 struct RgbaFrame {
     int width = 0, height = 0;
     int full_width = 0, full_height = 0;
     int roi_x = 0, roi_y = 0;
     std::vector<std::uint8_t> pixels;
+    PixelFormat pixel_format = PixelFormat::Rgba8;
     std::uint64_t sequence = 0;
 };
 
@@ -45,6 +48,9 @@ struct RendererStats {
     // Cumulative CPU timings; compare deltas over a measurement interval.
     double cpu_frame_wait_ms = 0, cpu_upload_wait_ms = 0;
     double cpu_upload_copy_ms = 0, cpu_acquire_ms = 0, cpu_present_ms = 0;
+    // Host steady-clock epoch, matching camera/IMU. Present return is NOT the
+    // time a pixel lights up; these delimit only CPU submission/present calls.
+    double last_submit_host_seconds = 0, last_present_return_host_seconds = 0;
     std::uint64_t uploaded_bytes = 0;
     std::uint64_t submitted_frames = 0, uploaded_frames = 0;
     std::uint64_t last_source_sequence = 0;
@@ -73,16 +79,17 @@ public:
     // Copies only this ROI to persistent staging and immediately queues transfer.
     // Repeated display frames do not upload. No draw-fence wait unless resized.
     void upload(const RgbaFrame& frame);
-    // The caller owns width * height * 4 readable RGBA bytes for this call.
+    // The caller owns width * height * 4 readable pixel bytes for this call.
     // Copies directly into staging, avoiding an intermediate full-frame vector.
     void upload_full_frame(int width, int height, const std::uint8_t* rgba,
-                           std::uint64_t sequence);
+                           std::uint64_t sequence, PixelFormat format = PixelFormat::Rgba8);
     // rgba points to the first pixel of the full image; row_stride_bytes may
     // include padding. Copies only ROI rows directly, without an intermediate
     // cropped vector. Caller owns (full_height-1)*stride+full_width*4 bytes.
     void upload_roi(int full_width, int full_height, int x, int y,
                     int width, int height, const std::uint8_t* rgba,
-                    std::size_t row_stride_bytes, std::uint64_t sequence);
+                    std::size_t row_stride_bytes, std::uint64_t sequence,
+                    PixelFormat format = PixelFormat::Rgba8);
     // Optional late-pose boundary: waits/acquires BEFORE caller samples IMU.
     // A successful acquire is retained until render(); no extra frame is queued.
     bool prepare_frame(bool nonblocking = false);

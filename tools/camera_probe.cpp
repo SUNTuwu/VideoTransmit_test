@@ -56,7 +56,13 @@ int main(int argc, char** argv) {
     if (!last) { std::cerr << "No frames: " << camera.lastError() << '\n'; return 1; }
     std::ofstream file(output, std::ios::binary);
     file << "P6\n" << last->width << ' ' << last->height << "\n255\n";
-    for (size_t i = 0; i < last->rgba.size(); i += 4) file.write(reinterpret_cast<const char*>(last->rgba.data() + i), 3);
+    for (size_t i = 0; i < last->rgba.size(); i += 4) {
+        const auto* pixel = last->rgba.data() + i;
+        if (last->pixelFormat == imu_demo::PixelFormat::Bgra8) {
+            const char rgb[] = {char(pixel[2]), char(pixel[1]), char(pixel[0])};
+            file.write(rgb, 3);
+        } else file.write(reinterpret_cast<const char*>(pixel), 3);
+    }
     if (!file) { std::cerr << "Failed to save " << output << '\n'; return 1; }
     std::cout << "CAPTURE frames=" << frames << " actual_fps=" << (frames > 1 ? double(frames - 1) / (lastTime - firstTime) : 0)
         << " callback_to_poll_mean_ms=" << sumAge / frames << " callback_to_poll_max_ms=" << maxAge

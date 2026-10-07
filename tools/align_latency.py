@@ -84,23 +84,99 @@ def resolve_intrinsics(args, width, height):
     cy = args.cy if args.cy is not None else (config["cy"] * scale_y if config.get("cy", 0) else (height - 1) / 2)
     if fx <= 0 or fy <= 0 or not all(math.isfinite(v) for v in (fx, fy, cx, cy)):
         raise ValueError("Resolved focal lengths must be positive and intrinsics finite")
+    coefficients = tuple(config.get(f"k{i}", 0.) for i in range(1, 5))
+    theta_max = math.radians(config.get("theta_max_deg", args.fov / 2))
+    valid_radius = config.get("valid_radius", 0.) * scale_x
+    validate_fisheye_model(coefficients, theta_max)
+    if not math.isfinite(valid_radius) or valid_radius < 0:
+        raise ValueError("valid_radius must be finite and nonnegative")
     args.fx, args.fy, args.cx, args.cy = fx, fy, cx, cy
+    args.k, args.theta_max, args.valid_radius = coefficients, theta_max, valid_radius
     return {
         "config_path": str(Path(path).resolve()) if path else None,
         "calibration_width": calibration_width, "calibration_height": calibration_height,
         "recorded_width": width, "recorded_height": height,
         "fx": fx, "fy": fy, "cx": cx, "cy": cy,
-        "model": "equidistant",
-        "nonzero_distortion_ignored": any(config.get(key, 0) != 0 for key in ("k1", "k2", "k3", "k4")),
+        "model": "opencv_fisheye",
+        "distortion_coefficients": list(coefficients),
+        "theta_max_deg": math.degrees(theta_max), "valid_radius": valid_radius,
+        "nonzero_distortion_ignored": False,
         "source_mode_note": "Recording header stores downsampled dimensions only. Use the same capture mode as the demo; source FPS/format are not encoded.",
     }
 
 
-def bearings(points, width, height, fx, fy, cx, cy):
+def distorted_radius(theta, coefficients):
+    """Same angular polynomial as the demo fragment shader (skew is zero)."""
+    theta = np.asarray(theta, float)
+    return theta * np.polynomial.polynomial.polyval(theta * theta, (1., *coefficients))
+
+
+def validate_fisheye_model(coefficients, theta_max):
+    """Reject folded or ill-conditioned radial mappings over the whole lens."""
+    coefficients = np.asarray(coefficients, float)
+    if coefficients.shape != (4,) or not np.all(np.isfinite(coefficients)):
+        raise ValueError("Fisheye k1..k4 must be four finite coefficients")
+    if not math.isfinite(theta_max) or not 0 < theta_max <= math.pi:
+        raise ValueError("Require 0 < theta_max_deg <= 180")
+    # d(theta_d)/d(theta) is a quartic in u=theta^2. Checking its endpoints
+    # AND every real stationary point avoids missing a narrow interior fold.
+    with np.errstate(over="ignore", invalid="ignore"):
+        derivative = np.r_[1., coefficients * [3., 5., 7., 9.]]
+        stationary = derivative[1:] * np.arange(1., 5.)
+    if not np.all(np.isfinite(derivative)) or not np.all(np.isfinite(stationary)):
+        raise ValueError("Fisheye distortion polynomial overflows")
+    candidates = [0., theta_max * theta_max]
+    try:
+        roots = np.polynomial.polynomial.polyroots(stationary)
+    except np.linalg.LinAlgError as error:
+        raise ValueError("Cannot validate fisheye distortion polynomial") from error
+    for root in roots:
+        if abs(root.imag) <= 1e-8 * max(1., abs(root.real)) and 0 < root.real < candidates[1]:
+            candidates.append(float(root.real))
+    with np.errstate(over="ignore", invalid="ignore"):
+        slopes = np.polynomial.polynomial.polyval(candidates, derivative)
+        maximum_radius = float(distorted_radius(theta_max, coefficients))
+    if (not np.all(np.isfinite(slopes)) or np.min(slopes) <= 1e-8 or
+            not math.isfinite(maximum_radius) or maximum_radius <= 0):
+        raise ValueError("Fisheye radial model must be finite and strictly monotonic through theta_max_deg")
+    return maximum_radius
+
+
+def bearing_mask(points, fx, fy, cx, cy, coefficients, theta_max, valid_radius=0.):
+    """Exclude points outside the calibrated angular support / optical circle."""
     p = np.asarray(points, float).reshape(-1, 2)
+    offset = p - [cx, cy]
+    radius = np.linalg.norm(offset / [fx, fy], axis=1)
+    maximum_radius = validate_fisheye_model(coefficients, theta_max)
+    valid = np.all(np.isfinite(p), axis=1) & (radius <= maximum_radius + 1e-12)
+    if valid_radius > 0:
+        valid &= np.linalg.norm(offset, axis=1) <= valid_radius
+    return valid
+
+
+def bearings(points, width, height, fx, fy, cx, cy, coefficients=(0., 0., 0., 0.), theta_max=math.pi):
+    p = np.asarray(points, float).reshape(-1, 2)
+    if not all(math.isfinite(value) for value in (fx, fy, cx, cy)) or min(fx, fy) <= 0:
+        raise ValueError("Bearing intrinsics must be finite with positive focal lengths")
     xy = (p - [cx, cy]) / [fx, fy]
-    theta = np.linalg.norm(xy, axis=1)
-    scale = np.divide(np.sin(theta), theta, out=np.ones_like(theta), where=theta > 1e-10)
+    radius = np.linalg.norm(xy, axis=1)
+    maximum_radius = validate_fisheye_model(coefficients, theta_max)
+    if not np.all(np.isfinite(radius)) or np.any(radius > maximum_radius + 1e-12):
+        raise ValueError("Image point is outside finite calibrated fisheye angular support")
+    if np.any(coefficients):
+        # Bracketed inversion is robust at >90 degrees and for all accepted
+        # monotonic models. Pinhole undistortPoints can lose this hemisphere.
+        lower, upper = np.zeros_like(radius), np.full_like(radius, theta_max)
+        for _ in range(48):
+            middle = (lower + upper) * .5
+            below = distorted_radius(middle, coefficients) < radius
+            lower = np.where(below, middle, lower)
+            upper = np.where(below, upper, middle)
+        theta = (lower + upper) * .5
+        theta = np.where(radius == 0, 0., theta)
+    else:
+        theta = radius
+    scale = np.divide(np.sin(theta), radius, out=np.ones_like(theta), where=radius > 1e-10)
     return np.column_stack([xy * scale[:, None], np.cos(theta)])
 
 
@@ -127,9 +203,14 @@ def visual_motion(times, frames, args):
     fy = args.fy or fx
     cx = args.cx if args.cx is not None else (width - 1) / 2
     cy = args.cy if args.cy is not None else (height - 1) / 2
+    coefficients = getattr(args, "k", (0., 0., 0., 0.))
+    theta_max = getattr(args, "theta_max", math.radians(args.fov / 2))
+    valid_radius = getattr(args, "valid_radius", 0.)
     intervals, rotations, qualities = [], [], []
     yy, xx = np.indices((height, width))
     spatial = ((xx - cx) / (width * .46)) ** 2 + ((yy - cy) / (height * .46)) ** 2 < 1
+    spatial &= bearing_mask(np.column_stack([xx.ravel(), yy.ravel()]), fx, fy, cx, cy,
+                            coefficients, theta_max, valid_radius).reshape(height, width)
     for i in range(1, len(frames)):
         dt = times[i] - times[i - 1]
         if not (0.002 < dt < 0.15):
@@ -148,9 +229,12 @@ def visual_motion(times, frames, args):
         p, q = points.reshape(-1, 2), moved.reshape(-1, 2)
         valid = (good.ravel() != 0) & (good_back.ravel() != 0) & (np.linalg.norm(backward.reshape(-1, 2) - p, axis=1) < 1)
         valid &= (q[:, 0] >= 0) & (q[:, 0] < width) & (q[:, 1] >= 0) & (q[:, 1] < height)
+        valid &= bearing_mask(p, fx, fy, cx, cy, coefficients, theta_max, valid_radius)
+        valid &= bearing_mask(q, fx, fy, cx, cy, coefficients, theta_max, valid_radius)
         if valid.sum() < 15:
             continue
-        result = fit_rotation(bearings(p[valid], width, height, fx, fy, cx, cy), bearings(q[valid], width, height, fx, fy, cx, cy))
+        result = fit_rotation(bearings(p[valid], width, height, fx, fy, cx, cy, coefficients, theta_max),
+                              bearings(q[valid], width, height, fx, fy, cx, cy, coefficients, theta_max))
         if result is None:
             continue
         rotation, count = result
@@ -258,7 +342,7 @@ def estimate_lag(intervals, visual, imu_times, gyro, max_ms=400):
         "onset_note": "Diagnostic only: first clear crossing of at least 0.20 rad/s; isolated small twitches are ignored. Correlation determines the calibrated lag.",
         "rejection_reasons": reasons,
         "definition": "effective image time = hostReceiptSeconds - camera_latency_ms/1000",
-        "limits": "Uncalibrated equidistant lens approximation, rolling shutter, exposure and temporal filtering limit accuracy. 1 ms search step is not 1 ms accuracy.",
+        "limits": "Lens calibration accuracy, rolling shutter, exposure and temporal filtering limit accuracy. 1 ms search step is not 1 ms accuracy.",
     }
     plot_data = (midpoint, speed, norms[best], lags * 1000, scores)
     return report, plot_data
@@ -282,7 +366,7 @@ def main():
     parser.add_argument("--config", help="Demo intrinsics cfg; automatically scaled to recorded frame dimensions")
     parser.add_argument("--max-ms", type=int, default=400)
     parser.add_argument("--fov", type=float, default=210)
-    parser.add_argument("--fx", type=float, help="Equidistant fx in recorded (160 px) image coordinates")
+    parser.add_argument("--fx", type=float, help="Fisheye fx in recorded (160 px) image coordinates")
     parser.add_argument("--fy", type=float)
     parser.add_argument("--cx", type=float)
     parser.add_argument("--cy", type=float)
